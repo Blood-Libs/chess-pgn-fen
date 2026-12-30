@@ -1,0 +1,1093 @@
+/// Universal Chess Interface (UCI) protocol parser and formatter.
+///
+/// Covers zero-allocation UCI coordinate moves (`e2e4`, `e7e8q`), all GUI-to-engine commands
+/// (`uci`, `debug`, `isready`, `setoption`, `register`, `ucinewgame`, `position`, `go`,
+/// `stop`, `ponderhit`, `quit`), and all engine-to-GUI responses (`id`, `uciok`, `readyok`,
+/// `bestmove`, `copyprotection`, `registration`, `info`, `option`).
+namespace chess_pgn_fen
+
+/// A UCI coordinate move (`from`, `to`, optional lowercase promotion role).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct UciMove {
+    /// Origin square.
+    pub from: Square,
+    /// Destination square.
+    pub to: Square,
+    /// Promotion role (`Knight`, `Bishop`, `Rook`, or `Queen`), if any.
+    pub promotion: Option<Role>,
+}
+
+/// Zero-allocation parser for a 4- or 5-byte UCI coordinate move (`"e2e4"`, `"e7e8q"`).
+///
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn parse_uci_move_bytes(bytes: [u8]) -> UciMove fails { ChessError } {
+    let n: u64 = bytes.len()
+    if n != 4u64 && n != 5u64 {
+        fail .InvalidUciMove { at: 0u64 }
+    }
+    let from: Square = try {
+        Square.parse_bytes_at(bytes, 0u64)?
+    } catch {
+        _ => fail .InvalidUciMove { at: 0u64 },
+    }
+    let to: Square = try {
+        Square.parse_bytes_at(bytes, 2u64)?
+    } catch {
+        _ => fail .InvalidUciMove { at: 2u64 },
+    }
+    if from == to {
+        fail .InvalidUciMove { at: 0u64 }
+    }
+    let promotion: Option<Role> = if n == 5u64 {
+        match bytes[4u64] {
+            113u8 => .Some(.Queen),
+            114u8 => .Some(.Rook),
+            98u8 => .Some(.Bishop),
+            110u8 => .Some(.Knight),
+            _ => fail .InvalidUciMove { at: 4u64 },
+        }
+    } else {
+        .None
+    }
+    UciMove { from, to, promotion }
+}
+
+/// Parse a UCI coordinate move string (`"e2e4"`, `"e7e8q"`).
+pub fn parse_uci_move(s: str) -> UciMove fails { ChessError } {
+    let b: [u8] = s
+    parse_uci_move_bytes(b)?
+}
+
+/// Convert a legal `Move` into a `UciMove`.
+@inline
+pub fn UciMove.from_move(mv: Move) -> UciMove {
+    UciMove { from: mv.from, to: mv.to, promotion: mv.promotion }
+}
+
+/// Resolve a `UciMove` to a fully classified legal `Move` in `pos` (setting castle, en passant,
+/// double-push, or promotion flags accurately). Fails with `ChessError.IllegalMove` if illegal.
+pub fn UciMove.to_move(u: UciMove, pos: Position) -> Move fails { ChessError } {
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    for i in 0u64..list.len {
+        let mv: Move = list.moves[i]
+        if mv.from == u.from && mv.to == u.to && mv.promotion == u.promotion {
+            return mv
+        }
+    }
+    fail .IllegalMove
+}
+
+/// Write a `UciMove` directly into `out` without intermediate allocations.
+@inline
+pub fn UciMove.write_bytes(u: UciMove, mut out: std.bytes.Bytes) {
+    u.from.write_bytes(mut out)
+    u.to.write_bytes(mut out)
+    if u.promotion is .Some(r) {
+        out.push_byte(r.to_lower_byte())
+    }
+}
+
+/// Format a `UciMove` as a UCI coordinate string (`"e2e4"`, `"e7e8q"`).
+pub fn UciMove.to_str(u: UciMove) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    u.write_bytes(mut out)
+    out.to_str() ?? "a1a1"
+}
+
+/// Write a `Move` in UCI coordinate notation directly into `out` (zero intermediate allocations).
+@inline
+pub fn write_uci_move(mv: Move, mut out: std.bytes.Bytes) {
+    UciMove.from_move(mv).write_bytes(mut out)
+}
+
+/// Format a `Move` as a UCI coordinate string (`"e2e4"`, `"e7e8q"`).
+pub fn move_to_uci(mv: Move) -> str {
+    UciMove.from_move(mv).to_str()
+}
+
+/// Parameters for the UCI `go` command.
+@derive(Eq, Show)
+pub struct GoParams {
+    /// Restrict search to these specific root moves (`searchmoves ...`).
+    pub searchmoves: Vec<UciMove>,
+    /// Start searching in pondering mode (`ponder`).
+    pub ponder: bool,
+    /// White time left in milliseconds (`wtime`).
+    pub wtime: Option<u64>,
+    /// Black time left in milliseconds (`btime`).
+    pub btime: Option<u64>,
+    /// White increment per move in milliseconds (`winc`).
+    pub winc: Option<u64>,
+    /// Black increment per move in milliseconds (`binc`).
+    pub binc: Option<u64>,
+    /// Moves remaining until next time control (`movestogo`).
+    pub movestogo: Option<u64>,
+    /// Search `depth` plies only (`depth`).
+    pub depth: Option<u64>,
+    /// Search `nodes` nodes only (`nodes`).
+    pub nodes: Option<u64>,
+    /// Search for a mate in `mate` moves (`mate`).
+    pub mate: Option<u64>,
+    /// Search for exactly `movetime` milliseconds (`movetime`).
+    pub movetime: Option<u64>,
+    /// Search until the `stop` command (`infinite`).
+    pub infinite: bool,
+    /// Run a Perft node count to `perft` plies (common Stockfish/UCI extension).
+    pub perft: Option<u64>,
+}
+
+/// Construct empty `GoParams` (all fields unset / `false`).
+pub fn GoParams.empty() -> GoParams {
+    GoParams {
+        searchmoves: Vec.new<UciMove>(),
+        ponder: false,
+        wtime: .None,
+        btime: .None,
+        winc: .None,
+        binc: .None,
+        movestogo: .None,
+        depth: .None,
+        nodes: .None,
+        mate: .None,
+        movetime: .None,
+        infinite: false,
+        perft: .None,
+    }
+}
+
+/// GUI-to-engine Universal Chess Interface (UCI) command.
+@derive(Eq, Show)
+pub enum UciCommand {
+    /// `uci`
+    Uci,
+    /// `debug on` / `debug off`
+    Debug(bool),
+    /// `isready`
+    IsReady,
+    /// `setoption name <name> [value <value>]`
+    SetOption { pub name: str, pub value: Option<str> },
+    /// `register later` or `register name <name> code <code>`
+    Register { pub later: bool, pub name: Option<str>, pub code: Option<str> },
+    /// `ucinewgame`
+    UciNewGame,
+    /// `position [startpos | fen <fenstring>] [moves <move1> ... <movei>]` (`fen == .None` means `startpos`).
+    Position { pub fen: Option<str>, pub moves: Vec<UciMove> },
+    /// `go <params...>`
+    Go(GoParams),
+    /// `stop`
+    Stop,
+    /// `ponderhit`
+    PonderHit,
+    /// `quit`
+    Quit,
+}
+
+/// Engine evaluation score reported in a UCI `info score` line.
+@derive(Copy, Eq, Show)
+pub enum UciScore {
+    /// Score in centipawns from the engine's point of view (`score cp <x>`).
+    Cp(i64),
+    /// Forced mate in `y` moves (`score mate <y>`, negative if engine is getting mated).
+    Mate(i64),
+}
+
+/// Bound qualifier on a UCI `info score`.
+@derive(Copy, Eq, Show)
+pub enum ScoreBound {
+    /// Exact score (no bound keyword).
+    Exact,
+    /// Score is a lower bound (`lowerbound`).
+    LowerBound,
+    /// Score is an upper bound (`upperbound`).
+    UpperBound,
+}
+
+/// Engine search information reported by a UCI `info` line.
+@derive(Eq, Show)
+pub struct UciInfo {
+    /// Search depth in plies (`depth`).
+    pub depth: Option<u64>,
+    /// Selective search depth in plies (`seldepth`).
+    pub seldepth: Option<u64>,
+    /// Time searched in milliseconds (`time`).
+    pub time_ms: Option<u64>,
+    /// Nodes searched (`nodes`).
+    pub nodes: Option<u64>,
+    /// Principal variation moves (`pv ...`).
+    pub pv: Vec<UciMove>,
+    /// MultiPV line index (`multipv`).
+    pub multipv: Option<u64>,
+    /// Centipawn or mate score (`score cp|mate`).
+    pub score: Option<UciScore>,
+    /// Score bound (`Exact`, `LowerBound`, or `UpperBound`).
+    pub score_bound: ScoreBound,
+    /// Currently searched root move (`currmove`).
+    pub currmove: Option<UciMove>,
+    /// 1-based number of the currently searched move (`currmovenumber`).
+    pub currmovenumber: Option<u64>,
+    /// Hash table fill in permill (`hashfull`, `0..=1000`).
+    pub hashfull: Option<u64>,
+    /// Nodes per second (`nps`).
+    pub nps: Option<u64>,
+    /// Endgame tablebase hits (`tbhits`).
+    pub tbhits: Option<u64>,
+    /// CPU usage in permill (`cpuload`).
+    pub cpuload: Option<u64>,
+    /// Free-form engine info text (`string ...`).
+    pub string: Option<str>,
+}
+
+/// Construct an empty `UciInfo`.
+pub fn UciInfo.empty() -> UciInfo {
+    UciInfo {
+        depth: .None,
+        seldepth: .None,
+        time_ms: .None,
+        nodes: .None,
+        pv: Vec.new<UciMove>(),
+        multipv: .None,
+        score: .None,
+        score_bound: .Exact,
+        currmove: .None,
+        currmovenumber: .None,
+        hashfull: .None,
+        nps: .None,
+        tbhits: .None,
+        cpuload: .None,
+        string: .None,
+    }
+}
+
+/// Option type specification advertised by an engine's UCI `option` response.
+@derive(Eq, Show)
+pub enum UciOptionType {
+    /// Boolean checkbox (`type check [default true|false]`).
+    Check { pub default_val: Option<bool> },
+    /// Bounded integer spin wheel (`type spin [default x] [min y] [max z]`).
+    Spin { pub default_val: Option<i64>, pub min_val: Option<i64>, pub max_val: Option<i64> },
+    /// Drop-down combo box (`type combo [default x] [var v1] [var v2] ...`).
+    Combo { pub default_val: Option<str>, pub vars: Vec<str> },
+    /// Stateless action button (`type button`).
+    Button,
+    /// Free-text string option (`type string [default x]`).
+    StringOpt { pub default_val: Option<str> },
+}
+
+/// Engine-to-GUI Universal Chess Interface (UCI) response.
+@derive(Eq, Show)
+pub enum UciResponse {
+    /// `id name <x>` or `id author <x>`
+    Id { pub name: Option<str>, pub author: Option<str> },
+    /// `uciok`
+    UciOk,
+    /// `readyok`
+    ReadyOk,
+    /// `bestmove <move | (none)> [ponder <move>]`
+    BestMove { pub best: Option<UciMove>, pub ponder: Option<UciMove> },
+    /// `copyprotection checking|ok|error`
+    CopyProtection(str),
+    /// `registration checking|ok|error`
+    Registration(str),
+    /// `info ...`
+    Info(UciInfo),
+    /// `option name <name> type <kind> ...`
+    Option { pub name: str, pub kind: UciOptionType },
+}
+
+/// A whitespace-delimited token span inside a UCI line.
+@derive(Copy, Eq, Show)
+priv struct UciTok {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Tokenize a UCI line into whitespace-separated spans, stripping trailing `\r`/`\n`.
+priv fn uci_tokenize(bytes: [u8]) -> Vec<UciTok> {
+    let n: u64 = bytes.len()
+    let out: Vec<UciTok> = Vec.new<UciTok>()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 13u8 || bytes[i] == 10u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 13u8 && bytes[i] != 10u8 {
+            i += 1u64
+        }
+        out.push(UciTok { start, end: i })
+    }
+    out
+}
+
+/// Compare byte slice `bytes[tok.start..tok.end]` against ASCII string literal `kw`.
+@inline
+priv fn uci_tok_eq(bytes: [u8], tok: UciTok, kw: str) -> bool {
+    let kb: [u8] = kw
+    let len: u64 = tok.end - tok.start
+    if len != kb.len() { return false }
+    for j in 0u64..len {
+        if bytes[tok.start + j] != kb[j] { return false }
+    }
+    true
+}
+
+/// Extract UTF-8 string slice for `bytes[start..end]`.
+priv fn uci_slice_str(bytes: [u8], start: u64, end: u64) -> str fails { ChessError } {
+    try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        _ => fail .InvalidUtf8 { at: start },
+    }
+}
+
+/// Parse an unsigned `u64` from token `tok`.
+priv fn uci_parse_u64(bytes: [u8], tok: UciTok, is_cmd: bool) -> u64 fails { ChessError } {
+    if tok.start >= tok.end {
+        if is_cmd { fail .InvalidUciCommand { at: tok.start } } else { fail .InvalidUciResponse { at: tok.start } }
+    }
+    let acc: u64 = 0u64
+    for i in tok.start..tok.end {
+        let b: u8 = bytes[i]
+        if !is_digit(b) {
+            if is_cmd { fail .InvalidUciCommand { at: tok.start } } else { fail .InvalidUciResponse { at: tok.start } }
+        }
+        if acc > 1_800_000_000_000_000_000u64 {
+            if is_cmd { fail .InvalidUciCommand { at: tok.start } } else { fail .InvalidUciResponse { at: tok.start } }
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    acc
+}
+
+/// Parse a signed `i64` from token `tok`.
+priv fn uci_parse_i64(bytes: [u8], tok: UciTok, is_cmd: bool) -> i64 fails { ChessError } {
+    if tok.start >= tok.end {
+        if is_cmd { fail .InvalidUciCommand { at: tok.start } } else { fail .InvalidUciResponse { at: tok.start } }
+    }
+    let neg: bool = false
+    let i: u64 = tok.start
+    if bytes[i] == 45u8 {
+        neg = true
+        i += 1u64
+    } else if bytes[i] == 43u8 {
+        i += 1u64
+    }
+    if i >= tok.end {
+        if is_cmd { fail .InvalidUciCommand { at: tok.start } } else { fail .InvalidUciResponse { at: tok.start } }
+    }
+    let acc: i64 = 0i64
+    while i < tok.end {
+        let b: u8 = bytes[i]
+        if !is_digit(b) {
+            if is_cmd { fail .InvalidUciCommand { at: tok.start } } else { fail .InvalidUciResponse { at: tok.start } }
+        }
+        if acc > 900_000_000_000_000_000i64 {
+            if is_cmd { fail .InvalidUciCommand { at: tok.start } } else { fail .InvalidUciResponse { at: tok.start } }
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { -acc } else { acc }
+}
+
+/// True iff `tok` is one of the UCI `go` subcommand keywords.
+priv fn is_go_keyword(bytes: [u8], tok: UciTok) -> bool {
+    uci_tok_eq(bytes, tok, "searchmoves")
+        || uci_tok_eq(bytes, tok, "ponder")
+        || uci_tok_eq(bytes, tok, "wtime")
+        || uci_tok_eq(bytes, tok, "btime")
+        || uci_tok_eq(bytes, tok, "winc")
+        || uci_tok_eq(bytes, tok, "binc")
+        || uci_tok_eq(bytes, tok, "movestogo")
+        || uci_tok_eq(bytes, tok, "depth")
+        || uci_tok_eq(bytes, tok, "nodes")
+        || uci_tok_eq(bytes, tok, "mate")
+        || uci_tok_eq(bytes, tok, "movetime")
+        || uci_tok_eq(bytes, tok, "infinite")
+        || uci_tok_eq(bytes, tok, "perft")
+}
+
+/// True iff `tok` is one of the UCI `info` subcommand keywords.
+priv fn is_info_keyword(bytes: [u8], tok: UciTok) -> bool {
+    uci_tok_eq(bytes, tok, "depth")
+        || uci_tok_eq(bytes, tok, "seldepth")
+        || uci_tok_eq(bytes, tok, "time")
+        || uci_tok_eq(bytes, tok, "nodes")
+        || uci_tok_eq(bytes, tok, "pv")
+        || uci_tok_eq(bytes, tok, "multipv")
+        || uci_tok_eq(bytes, tok, "score")
+        || uci_tok_eq(bytes, tok, "currmove")
+        || uci_tok_eq(bytes, tok, "currmovenumber")
+        || uci_tok_eq(bytes, tok, "hashfull")
+        || uci_tok_eq(bytes, tok, "nps")
+        || uci_tok_eq(bytes, tok, "tbhits")
+        || uci_tok_eq(bytes, tok, "cpuload")
+        || uci_tok_eq(bytes, tok, "string")
+        || uci_tok_eq(bytes, tok, "refutation")
+        || uci_tok_eq(bytes, tok, "currline")
+}
+
+/// True iff `tok` is a UCI `option` clause keyword.
+priv fn is_option_keyword(bytes: [u8], tok: UciTok) -> bool {
+    uci_tok_eq(bytes, tok, "type")
+        || uci_tok_eq(bytes, tok, "default")
+        || uci_tok_eq(bytes, tok, "min")
+        || uci_tok_eq(bytes, tok, "max")
+        || uci_tok_eq(bytes, tok, "var")
+}
+
+/// Join tokens `toks[from_idx..to_idx]` using their original span in `bytes`.
+priv fn uci_join_span(bytes: [u8], toks: Vec<UciTok>, from_idx: u64, to_idx: u64) -> str fails { ChessError } {
+    if from_idx >= to_idx { return "" }
+    let first: UciTok = toks[from_idx]
+    let last: UciTok = toks[to_idx - 1u64]
+    uci_slice_str(bytes, first.start, last.end)?
+}
+
+/// Parse a GUI-to-engine UCI command line.
+pub fn parse_uci_command(line: str) -> UciCommand fails { ChessError } {
+    let bytes: [u8] = line
+    let toks: Vec<UciTok> = uci_tokenize(bytes)
+    let nt: u64 = toks.len()
+    if nt == 0u64 { fail .Empty }
+
+    let head: UciTok = toks[0u64]
+    if uci_tok_eq(bytes, head, "uci") {
+        if nt != 1u64 { fail .InvalidUciCommand { at: toks[1u64].start } }
+        return .Uci
+    }
+    if uci_tok_eq(bytes, head, "isready") {
+        if nt != 1u64 { fail .InvalidUciCommand { at: toks[1u64].start } }
+        return .IsReady
+    }
+    if uci_tok_eq(bytes, head, "ucinewgame") {
+        if nt != 1u64 { fail .InvalidUciCommand { at: toks[1u64].start } }
+        return .UciNewGame
+    }
+    if uci_tok_eq(bytes, head, "stop") {
+        if nt != 1u64 { fail .InvalidUciCommand { at: toks[1u64].start } }
+        return .Stop
+    }
+    if uci_tok_eq(bytes, head, "ponderhit") {
+        if nt != 1u64 { fail .InvalidUciCommand { at: toks[1u64].start } }
+        return .PonderHit
+    }
+    if uci_tok_eq(bytes, head, "quit") {
+        if nt != 1u64 { fail .InvalidUciCommand { at: toks[1u64].start } }
+        return .Quit
+    }
+    if uci_tok_eq(bytes, head, "debug") {
+        if nt != 2u64 { fail .InvalidUciCommand { at: head.end } }
+        if uci_tok_eq(bytes, toks[1u64], "on") { return .Debug(true) }
+        if uci_tok_eq(bytes, toks[1u64], "off") { return .Debug(false) }
+        fail .InvalidUciCommand { at: toks[1u64].start }
+    }
+    if uci_tok_eq(bytes, head, "setoption") {
+        if nt < 3u64 || !uci_tok_eq(bytes, toks[1u64], "name") {
+            fail .InvalidUciCommand { at: head.end }
+        }
+        let val_kw_idx: Option<u64> = .None
+        for k in 2u64..nt {
+            if uci_tok_eq(bytes, toks[k], "value") {
+                val_kw_idx = .Some(k)
+                break
+            }
+        }
+        match val_kw_idx {
+            .Some(vi) => {
+                if vi <= 2u64 { fail .InvalidUciCommand { at: toks[vi].start } }
+                let name: str = uci_join_span(bytes, toks, 2u64, vi)?
+                let value: Option<str> = if vi + 1u64 < nt {
+                    .Some(uci_join_span(bytes, toks, vi + 1u64, nt)?)
+                } else {
+                    .Some("")
+                }
+                return .SetOption { name, value }
+            },
+            .None => {
+                let name: str = uci_join_span(bytes, toks, 2u64, nt)?
+                return .SetOption { name, value: .None }
+            },
+        }
+    }
+    if uci_tok_eq(bytes, head, "register") {
+        if nt < 2u64 { fail .InvalidUciCommand { at: head.end } }
+        if uci_tok_eq(bytes, toks[1u64], "later") {
+            if nt != 2u64 { fail .InvalidUciCommand { at: toks[2u64].start } }
+            return .Register { later: true, name: .None, code: .None }
+        }
+        let name_start: Option<u64> = .None
+        let code_start: Option<u64> = .None
+        for k in 1u64..nt {
+            if uci_tok_eq(bytes, toks[k], "name") && name_start.is_none() {
+                name_start = .Some(k)
+            } else if uci_tok_eq(bytes, toks[k], "code") && code_start.is_none() {
+                code_start = .Some(k)
+            }
+        }
+        let reg_name: Option<str> = match name_start {
+            .Some(ni) => {
+                let end_i: u64 = match code_start {
+                    .Some(ci) if ci > ni => ci,
+                    _ => nt,
+                }
+                if ni + 1u64 >= end_i { fail .InvalidUciCommand { at: toks[ni].start } }
+                .Some(uci_join_span(bytes, toks, ni + 1u64, end_i)?)
+            },
+            .None => .None,
+        }
+        let reg_code: Option<str> = match code_start {
+            .Some(ci) => {
+                let end_i: u64 = match name_start {
+                    .Some(ni) if ni > ci => ni,
+                    _ => nt,
+                }
+                if ci + 1u64 >= end_i { fail .InvalidUciCommand { at: toks[ci].start } }
+                .Some(uci_join_span(bytes, toks, ci + 1u64, end_i)?)
+            },
+            .None => .None,
+        }
+        if reg_name.is_none() && reg_code.is_none() {
+            fail .InvalidUciCommand { at: toks[1u64].start }
+        }
+        return .Register { later: false, name: reg_name, code: reg_code }
+    }
+    if uci_tok_eq(bytes, head, "position") {
+        if nt < 2u64 { fail .InvalidUciCommand { at: head.end } }
+        let idx: u64 = 1u64
+        let fen_opt: Option<str> = if uci_tok_eq(bytes, toks[idx], "startpos") {
+            idx += 1u64
+            .None
+        } else if uci_tok_eq(bytes, toks[idx], "fen") {
+            idx += 1u64
+            let fen_start_idx: u64 = idx
+            while idx < nt && !uci_tok_eq(bytes, toks[idx], "moves") {
+                idx += 1u64
+            }
+            if idx == fen_start_idx {
+                fail .InvalidUciCommand { at: toks[fen_start_idx - 1u64].end }
+            }
+            .Some(uci_join_span(bytes, toks, fen_start_idx, idx)?)
+        } else {
+            fail .InvalidUciCommand { at: toks[idx].start }
+        }
+        let moves: Vec<UciMove> = Vec.new<UciMove>()
+        if idx < nt {
+            if !uci_tok_eq(bytes, toks[idx], "moves") {
+                fail .InvalidUciCommand { at: toks[idx].start }
+            }
+            idx += 1u64
+            while idx < nt {
+                let mt: UciTok = toks[idx]
+                let mv: UciMove = parse_uci_move_bytes(bytes[mt.start..mt.end])?
+                moves.push(mv)
+                idx += 1u64
+            }
+        }
+        return .Position { fen: fen_opt, moves }
+    }
+    if uci_tok_eq(bytes, head, "go") {
+        let gp: GoParams = GoParams.empty()
+        let idx: u64 = 1u64
+        while idx < nt {
+            let tk: UciTok = toks[idx]
+            if uci_tok_eq(bytes, tk, "ponder") {
+                gp.ponder = true
+                idx += 1u64
+            } else if uci_tok_eq(bytes, tk, "infinite") {
+                gp.infinite = true
+                idx += 1u64
+            } else if uci_tok_eq(bytes, tk, "searchmoves") {
+                idx += 1u64
+                while idx < nt && !is_go_keyword(bytes, toks[idx]) {
+                    let mt: UciTok = toks[idx]
+                    gp.searchmoves.push(parse_uci_move_bytes(bytes[mt.start..mt.end])?)
+                    idx += 1u64
+                }
+            } else if uci_tok_eq(bytes, tk, "wtime") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.wtime = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "btime") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.btime = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "winc") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.winc = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "binc") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.binc = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "movestogo") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.movestogo = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "depth") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.depth = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "nodes") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.nodes = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "mate") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.mate = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "movetime") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.movetime = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "perft") {
+                if idx + 1u64 >= nt { fail .InvalidUciCommand { at: tk.start } }
+                gp.perft = .Some(uci_parse_u64(bytes, toks[idx + 1u64], true)?)
+                idx += 2u64
+            } else {
+                fail .InvalidUciCommand { at: tk.start }
+            }
+        }
+        return .Go(gp)
+    }
+
+    fail .InvalidUciCommand { at: head.start }
+}
+
+/// Format a GUI-to-engine `UciCommand` into a canonical UCI wire line.
+pub fn format_uci_command(cmd: UciCommand) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    match cmd {
+        .Uci => out.push_str("uci"),
+        .Debug(on) => {
+            out.push_str(if on { "debug on" } else { "debug off" })
+        },
+        .IsReady => out.push_str("isready"),
+        .SetOption { name, value } => {
+            out.push_str("setoption name ")
+            out.push_str(name)
+            if value is .Some(v) {
+                out.push_str(" value ")
+                out.push_str(v)
+            }
+        },
+        .Register { later, name, code } => {
+            out.push_str("register")
+            if later {
+                out.push_str(" later")
+            } else {
+                if name is .Some(nm) {
+                    out.push_str(" name ")
+                    out.push_str(nm)
+                }
+                if code is .Some(cd) {
+                    out.push_str(" code ")
+                    out.push_str(cd)
+                }
+            }
+        },
+        .UciNewGame => out.push_str("ucinewgame"),
+        .Position { fen, moves } => {
+            out.push_str("position ")
+            match fen {
+                .Some(f) => {
+                    out.push_str("fen ")
+                    out.push_str(f)
+                },
+                .None => out.push_str("startpos"),
+            }
+            if moves.len() > 0u64 {
+                out.push_str(" moves")
+                for i in 0u64..moves.len() {
+                    out.push_byte(32u8)
+                    moves[i].write_bytes(mut out)
+                }
+            }
+        },
+        .Go(gp) => {
+            out.push_str("go")
+            if gp.searchmoves.len() > 0u64 {
+                out.push_str(" searchmoves")
+                for i in 0u64..gp.searchmoves.len() {
+                    out.push_byte(32u8)
+                    gp.searchmoves[i].write_bytes(mut out)
+                }
+            }
+            if gp.ponder { out.push_str(" ponder") }
+            if gp.wtime is .Some(v) { out.push_str(" wtime "); out.push_u64(v) }
+            if gp.btime is .Some(v) { out.push_str(" btime "); out.push_u64(v) }
+            if gp.winc is .Some(v) { out.push_str(" winc "); out.push_u64(v) }
+            if gp.binc is .Some(v) { out.push_str(" binc "); out.push_u64(v) }
+            if gp.movestogo is .Some(v) { out.push_str(" movestogo "); out.push_u64(v) }
+            if gp.depth is .Some(v) { out.push_str(" depth "); out.push_u64(v) }
+            if gp.nodes is .Some(v) { out.push_str(" nodes "); out.push_u64(v) }
+            if gp.mate is .Some(v) { out.push_str(" mate "); out.push_u64(v) }
+            if gp.movetime is .Some(v) { out.push_str(" movetime "); out.push_u64(v) }
+            if gp.infinite { out.push_str(" infinite") }
+            if gp.perft is .Some(v) { out.push_str(" perft "); out.push_u64(v) }
+        },
+        .Stop => out.push_str("stop"),
+        .PonderHit => out.push_str("ponderhit"),
+        .Quit => out.push_str("quit"),
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse an engine-to-GUI UCI response line.
+pub fn parse_uci_response(line: str) -> UciResponse fails { ChessError } {
+    let bytes: [u8] = line
+    let toks: Vec<UciTok> = uci_tokenize(bytes)
+    let nt: u64 = toks.len()
+    if nt == 0u64 { fail .Empty }
+
+    let head: UciTok = toks[0u64]
+    if uci_tok_eq(bytes, head, "uciok") {
+        if nt != 1u64 { fail .InvalidUciResponse { at: toks[1u64].start } }
+        return .UciOk
+    }
+    if uci_tok_eq(bytes, head, "readyok") {
+        if nt != 1u64 { fail .InvalidUciResponse { at: toks[1u64].start } }
+        return .ReadyOk
+    }
+    if uci_tok_eq(bytes, head, "id") {
+        if nt < 3u64 { fail .InvalidUciResponse { at: head.end } }
+        if uci_tok_eq(bytes, toks[1u64], "name") {
+            let nm: str = uci_join_span(bytes, toks, 2u64, nt)?
+            return .Id { name: .Some(nm), author: .None }
+        }
+        if uci_tok_eq(bytes, toks[1u64], "author") {
+            let au: str = uci_join_span(bytes, toks, 2u64, nt)?
+            return .Id { name: .None, author: .Some(au) }
+        }
+        fail .InvalidUciResponse { at: toks[1u64].start }
+    }
+    if uci_tok_eq(bytes, head, "bestmove") {
+        if nt < 2u64 { fail .InvalidUciResponse { at: head.end } }
+        let bt: UciTok = toks[1u64]
+        let best: Option<UciMove> = if uci_tok_eq(bytes, bt, "(none)") || uci_tok_eq(bytes, bt, "0000") {
+            .None
+        } else {
+            .Some(parse_uci_move_bytes(bytes[bt.start..bt.end])?)
+        }
+        let ponder: Option<UciMove> = if nt == 2u64 {
+            .None
+        } else if nt == 4u64 && uci_tok_eq(bytes, toks[2u64], "ponder") {
+            let pt: UciTok = toks[3u64]
+            .Some(parse_uci_move_bytes(bytes[pt.start..pt.end])?)
+        } else {
+            fail .InvalidUciResponse { at: toks[2u64].start }
+        }
+        return .BestMove { best, ponder }
+    }
+    if uci_tok_eq(bytes, head, "copyprotection") {
+        if nt != 2u64 { fail .InvalidUciResponse { at: head.end } }
+        let st: str = uci_slice_str(bytes, toks[1u64].start, toks[1u64].end)?
+        return .CopyProtection(st)
+    }
+    if uci_tok_eq(bytes, head, "registration") {
+        if nt != 2u64 { fail .InvalidUciResponse { at: head.end } }
+        let st: str = uci_slice_str(bytes, toks[1u64].start, toks[1u64].end)?
+        return .Registration(st)
+    }
+    if uci_tok_eq(bytes, head, "info") {
+        let info: UciInfo = UciInfo.empty()
+        let idx: u64 = 1u64
+        while idx < nt {
+            let tk: UciTok = toks[idx]
+            if uci_tok_eq(bytes, tk, "depth") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.depth = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "seldepth") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.seldepth = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "time") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.time_ms = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "nodes") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.nodes = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "multipv") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.multipv = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "score") {
+                if idx + 2u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                if uci_tok_eq(bytes, toks[idx + 1u64], "cp") {
+                    info.score = .Some(.Cp(uci_parse_i64(bytes, toks[idx + 2u64], false)?))
+                } else if uci_tok_eq(bytes, toks[idx + 1u64], "mate") {
+                    info.score = .Some(.Mate(uci_parse_i64(bytes, toks[idx + 2u64], false)?))
+                } else {
+                    fail .InvalidUciResponse { at: toks[idx + 1u64].start }
+                }
+                idx += 3u64
+                if idx < nt && uci_tok_eq(bytes, toks[idx], "lowerbound") {
+                    info.score_bound = .LowerBound
+                    idx += 1u64
+                } else if idx < nt && uci_tok_eq(bytes, toks[idx], "upperbound") {
+                    info.score_bound = .UpperBound
+                    idx += 1u64
+                }
+            } else if uci_tok_eq(bytes, tk, "currmove") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                let mt: UciTok = toks[idx + 1u64]
+                info.currmove = .Some(parse_uci_move_bytes(bytes[mt.start..mt.end])?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "currmovenumber") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.currmovenumber = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "hashfull") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.hashfull = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "nps") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.nps = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "tbhits") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.tbhits = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "cpuload") {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: tk.start } }
+                info.cpuload = .Some(uci_parse_u64(bytes, toks[idx + 1u64], false)?)
+                idx += 2u64
+            } else if uci_tok_eq(bytes, tk, "pv") {
+                idx += 1u64
+                while idx < nt && !is_info_keyword(bytes, toks[idx]) {
+                    let mt: UciTok = toks[idx]
+                    info.pv.push(parse_uci_move_bytes(bytes[mt.start..mt.end])?)
+                    idx += 1u64
+                }
+            } else if uci_tok_eq(bytes, tk, "string") {
+                if idx + 1u64 < nt {
+                    info.string = .Some(uci_join_span(bytes, toks, idx + 1u64, nt)?)
+                } else {
+                    info.string = .Some("")
+                }
+                break
+            } else {
+                fail .InvalidUciResponse { at: tk.start }
+            }
+        }
+        return .Info(info)
+    }
+    if uci_tok_eq(bytes, head, "option") {
+        if nt < 5u64 || !uci_tok_eq(bytes, toks[1u64], "name") {
+            fail .InvalidUciResponse { at: head.end }
+        }
+        let type_idx: Option<u64> = .None
+        for k in 2u64..nt {
+            if uci_tok_eq(bytes, toks[k], "type") {
+                type_idx = .Some(k)
+                break
+            }
+        }
+        let ti: u64 = match type_idx {
+            .Some(v) if v > 2u64 && v + 1u64 < nt => v,
+            _ => fail .InvalidUciResponse { at: head.end },
+        }
+        let name: str = uci_join_span(bytes, toks, 2u64, ti)?
+        let kind_tok: UciTok = toks[ti + 1u64]
+        let idx: u64 = ti + 2u64
+
+        if uci_tok_eq(bytes, kind_tok, "button") {
+            return .Option { name, kind: .Button }
+        }
+        if uci_tok_eq(bytes, kind_tok, "check") {
+            let def_b: Option<bool> = .None
+            if idx + 1u64 < nt && uci_tok_eq(bytes, toks[idx], "default") {
+                if uci_tok_eq(bytes, toks[idx + 1u64], "true") {
+                    def_b = .Some(true)
+                } else if uci_tok_eq(bytes, toks[idx + 1u64], "false") {
+                    def_b = .Some(false)
+                } else {
+                    fail .InvalidUciResponse { at: toks[idx + 1u64].start }
+                }
+            }
+            return .Option { name, kind: .Check { default_val: def_b } }
+        }
+        if uci_tok_eq(bytes, kind_tok, "spin") {
+            let def_v: Option<i64> = .None
+            let min_v: Option<i64> = .None
+            let max_v: Option<i64> = .None
+            while idx < nt {
+                if idx + 1u64 >= nt { fail .InvalidUciResponse { at: toks[idx].start } }
+                if uci_tok_eq(bytes, toks[idx], "default") {
+                    def_v = .Some(uci_parse_i64(bytes, toks[idx + 1u64], false)?)
+                } else if uci_tok_eq(bytes, toks[idx], "min") {
+                    min_v = .Some(uci_parse_i64(bytes, toks[idx + 1u64], false)?)
+                } else if uci_tok_eq(bytes, toks[idx], "max") {
+                    max_v = .Some(uci_parse_i64(bytes, toks[idx + 1u64], false)?)
+                } else {
+                    fail .InvalidUciResponse { at: toks[idx].start }
+                }
+                idx += 2u64
+            }
+            return .Option { name, kind: .Spin { default_val: def_v, min_val: min_v, max_val: max_v } }
+        }
+        if uci_tok_eq(bytes, kind_tok, "string") {
+            let def_s: Option<str> = .None
+            if idx < nt && uci_tok_eq(bytes, toks[idx], "default") {
+                if idx + 1u64 < nt {
+                    let v: str = uci_join_span(bytes, toks, idx + 1u64, nt)?
+                    def_s = .Some(if v == "<empty>" { "" } else { v })
+                } else {
+                    def_s = .Some("")
+                }
+            }
+            return .Option { name, kind: .StringOpt { default_val: def_s } }
+        }
+        if uci_tok_eq(bytes, kind_tok, "combo") {
+            let def_s: Option<str> = .None
+            let vars: Vec<str> = Vec.new<str>()
+            while idx < nt {
+                if uci_tok_eq(bytes, toks[idx], "default") {
+                    idx += 1u64
+                    let vs: u64 = idx
+                    while idx < nt && !is_option_keyword(bytes, toks[idx]) {
+                        idx += 1u64
+                    }
+                    def_s = .Some(uci_join_span(bytes, toks, vs, idx)?)
+                } else if uci_tok_eq(bytes, toks[idx], "var") {
+                    idx += 1u64
+                    let vs: u64 = idx
+                    while idx < nt && !is_option_keyword(bytes, toks[idx]) {
+                        idx += 1u64
+                    }
+                    if idx > vs {
+                        vars.push(uci_join_span(bytes, toks, vs, idx)?)
+                    }
+                } else {
+                    fail .InvalidUciResponse { at: toks[idx].start }
+                }
+            }
+            return .Option { name, kind: .Combo { default_val: def_s, vars } }
+        }
+        fail .InvalidUciResponse { at: kind_tok.start }
+    }
+
+    fail .InvalidUciResponse { at: head.start }
+}
+
+/// Format an engine-to-GUI `UciResponse` into a canonical UCI wire line.
+pub fn format_uci_response(resp: UciResponse) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    match resp {
+        .Id { name, author } => {
+            if name is .Some(nm) {
+                out.push_str("id name ")
+                out.push_str(nm)
+            } else if author is .Some(au) {
+                out.push_str("id author ")
+                out.push_str(au)
+            }
+        },
+        .UciOk => out.push_str("uciok"),
+        .ReadyOk => out.push_str("readyok"),
+        .BestMove { best, ponder } => {
+            out.push_str("bestmove ")
+            match best {
+                .Some(bm) => bm.write_bytes(mut out),
+                .None => out.push_str("(none)"),
+            }
+            if ponder is .Some(pm) {
+                out.push_str(" ponder ")
+                pm.write_bytes(mut out)
+            }
+        },
+        .CopyProtection(st) => {
+            out.push_str("copyprotection ")
+            out.push_str(st)
+        },
+        .Registration(st) => {
+            out.push_str("registration ")
+            out.push_str(st)
+        },
+        .Info(info) => {
+            out.push_str("info")
+            if info.depth is .Some(v) { out.push_str(" depth "); out.push_u64(v) }
+            if info.seldepth is .Some(v) { out.push_str(" seldepth "); out.push_u64(v) }
+            if info.multipv is .Some(v) { out.push_str(" multipv "); out.push_u64(v) }
+            if info.score is .Some(sc) {
+                match sc {
+                    .Cp(v) => { out.push_str(" score cp "); out.push_i64(v) },
+                    .Mate(v) => { out.push_str(" score mate "); out.push_i64(v) },
+                }
+                match info.score_bound {
+                    .Exact => {},
+                    .LowerBound => out.push_str(" lowerbound"),
+                    .UpperBound => out.push_str(" upperbound"),
+                }
+            }
+            if info.nodes is .Some(v) { out.push_str(" nodes "); out.push_u64(v) }
+            if info.nps is .Some(v) { out.push_str(" nps "); out.push_u64(v) }
+            if info.hashfull is .Some(v) { out.push_str(" hashfull "); out.push_u64(v) }
+            if info.tbhits is .Some(v) { out.push_str(" tbhits "); out.push_u64(v) }
+            if info.cpuload is .Some(v) { out.push_str(" cpuload "); out.push_u64(v) }
+            if info.time_ms is .Some(v) { out.push_str(" time "); out.push_u64(v) }
+            if info.currmove is .Some(cm) {
+                out.push_str(" currmove ")
+                cm.write_bytes(mut out)
+            }
+            if info.currmovenumber is .Some(v) { out.push_str(" currmovenumber "); out.push_u64(v) }
+            if info.pv.len() > 0u64 {
+                out.push_str(" pv")
+                for i in 0u64..info.pv.len() {
+                    out.push_byte(32u8)
+                    info.pv[i].write_bytes(mut out)
+                }
+            }
+            if info.string is .Some(s) {
+                out.push_str(" string ")
+                out.push_str(s)
+            }
+        },
+        .Option { name, kind } => {
+            out.push_str("option name ")
+            out.push_str(name)
+            match kind {
+                .Button => out.push_str(" type button"),
+                .Check { default_val } => {
+                    out.push_str(" type check")
+                    if default_val is .Some(b) {
+                        out.push_str(if b { " default true" } else { " default false" })
+                    }
+                },
+                .Spin { default_val, min_val, max_val } => {
+                    out.push_str(" type spin")
+                    if default_val is .Some(v) { out.push_str(" default "); out.push_i64(v) }
+                    if min_val is .Some(v) { out.push_str(" min "); out.push_i64(v) }
+                    if max_val is .Some(v) { out.push_str(" max "); out.push_i64(v) }
+                },
+                .StringOpt { default_val } => {
+                    out.push_str(" type string")
+                    if default_val is .Some(v) {
+                        out.push_str(" default ")
+                        out.push_str(if v.is_empty() { "<empty>" } else { v })
+                    }
+                },
+                .Combo { default_val, vars } => {
+                    out.push_str(" type combo")
+                    if default_val is .Some(v) {
+                        out.push_str(" default ")
+                        out.push_str(v)
+                    }
+                    for i in 0u64..vars.len() {
+                        if vars.get_view(i) is .Some(vv) {
+                            out.push_str(" var ")
+                            out.push_str(vv)
+                        }
+                    }
+                },
+            }
+        },
+    }
+    out.to_str() ?? ""
+}

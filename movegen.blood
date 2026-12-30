@@ -1,0 +1,747 @@
+/// 100% legal FIDE bitboard move generator, check/pin/en-passant-pin analyzer,
+/// zero-allocation `play_move` with incremental Zobrist hashing, terminal status
+/// evaluator, and zero-allocation `perft` / `perft_divide`.
+namespace chess_pgn_fen
+
+/// Return a bitboard of all pieces of `by_color` attacking `sq` under occupancy `occ`.
+@inline
+pub fn attackers_to_occ(pos: Position, sq: Square, by_color: Color, occ: u64) -> u64 {
+    let their_bb: u64 = pos.color_bb(by_color)
+    let idx: u64 = sq.raw.to_u64()
+    let pawn_mask: u64 = match by_color {
+        .White => BLACK_PAWN_ATTACKS[idx],
+        .Black => WHITE_PAWN_ATTACKS[idx],
+    }
+    let att_pawns: u64 = pawn_mask & pos.pawns & their_bb
+    let att_knights: u64 = KNIGHT_ATTACKS[idx] & pos.knights & their_bb
+    let att_kings: u64 = KING_ATTACKS[idx] & pos.kings & their_bb
+    let diag_sliders: u64 = (pos.bishops | pos.queens) & their_bb
+    let att_diag: u64 = if diag_sliders != 0u64 { bishop_attacks(sq, occ) & diag_sliders } else { 0u64 }
+    let ortho_sliders: u64 = (pos.rooks | pos.queens) & their_bb
+    let att_ortho: u64 = if ortho_sliders != 0u64 { rook_attacks(sq, occ) & ortho_sliders } else { 0u64 }
+    att_pawns | att_knights | att_kings | att_diag | att_ortho
+}
+
+/// Return a bitboard of all pieces of `by_color` attacking `sq` in `pos`.
+@inline
+pub fn attackers_to(pos: Position, sq: Square, by_color: Color) -> u64 {
+    attackers_to_occ(pos, sq, by_color, pos.occupied())
+}
+
+/// Fast short-circuit check whether `sq` is attacked by `by_color` under occupancy `occ`.
+@inline
+pub fn is_square_attacked_occ(pos: Position, sq: Square, by_color: Color, occ: u64) -> bool {
+    let their_bb: u64 = pos.color_bb(by_color)
+    let idx: u64 = sq.raw.to_u64()
+    let pawn_mask: u64 = match by_color {
+        .White => BLACK_PAWN_ATTACKS[idx],
+        .Black => WHITE_PAWN_ATTACKS[idx],
+    }
+    if (pawn_mask & pos.pawns & their_bb) != 0u64 { return true }
+    if (KNIGHT_ATTACKS[idx] & pos.knights & their_bb) != 0u64 { return true }
+    if (KING_ATTACKS[idx] & pos.kings & their_bb) != 0u64 { return true }
+    let ortho_sliders: u64 = (pos.rooks | pos.queens) & their_bb
+    if ortho_sliders != 0u64 && (rook_attacks(sq, occ) & ortho_sliders) != 0u64 { return true }
+    let diag_sliders: u64 = (pos.bishops | pos.queens) & their_bb
+    if diag_sliders != 0u64 && (bishop_attacks(sq, occ) & diag_sliders) != 0u64 { return true }
+    false
+}
+
+/// True iff `sq` is attacked by any piece of `by_color` in `pos`.
+@inline
+pub fn is_square_attacked(pos: Position, sq: Square, by_color: Color) -> bool {
+    is_square_attacked_occ(pos, sq, by_color, pos.occupied())
+}
+
+/// True iff the side to move (`pos.turn`) currently has its king in check.
+@inline
+pub fn is_in_check(pos: Position) -> bool {
+    match pos.king_square(pos.turn) {
+        .Some(ksq) => is_square_attacked(pos, ksq, pos.turn.flip()),
+        .None => false,
+    }
+}
+
+/// True iff `a`, `b`, and `c` all lie on the same rank, file, diagonal, or anti-diagonal.
+@inline
+priv fn aligned_squares(a: Square, b: Square, c: Square) -> bool {
+    let fa: u8 = a.file()
+    let ra: u8 = a.rank()
+    let fb: u8 = b.file()
+    let rb: u8 = b.rank()
+    let fc: u8 = c.file()
+    let rc: u8 = c.rank()
+    if ra == rb {
+        rc == ra
+    } else if fa == fb {
+        fc == fa
+    } else if (ra + 8u8 - fa) == (rb + 8u8 - fb) {
+        (rc + 8u8 - fc) == (ra + 8u8 - fa)
+    } else if (ra + fa) == (rb + fb) {
+        (rc + fc) == (ra + fa)
+    } else {
+        false
+    }
+}
+
+/// Bitboard of squares strictly between `a` and `b` if they share a rank, file, or diagonal, else `0`.
+@inline
+priv fn between_squares(a: Square, b: Square) -> u64 {
+    let fa: u8 = a.file()
+    let ra: u8 = a.rank()
+    let fb: u8 = b.file()
+    let rb: u8 = b.rank()
+    if fa == fb || ra == rb {
+        rook_attacks(a, b.bit()) & rook_attacks(b, a.bit())
+    } else {
+        let df: u8 = if fa >= fb { fa - fb } else { fb - fa }
+        let dr: u8 = if ra >= rb { ra - rb } else { rb - ra }
+        if df == dr {
+            bishop_attacks(a, b.bit()) & bishop_attacks(b, a.bit())
+        } else {
+            0u64
+        }
+    }
+}
+
+/// Exact legality check for an en passant capture `from -> to` removing enemy pawn at `cap_sq`.
+///
+/// Explicitly verifies the post-capture occupancy with both pawns removed from the rank and the
+/// capturing pawn placed on `to`, catching horizontal 5th/4th-rank rook/queen pins, diagonal pins,
+/// and check-evasion captures of a double-pushed checking pawn.
+@inline
+priv fn is_ep_legal(pos: Position, king_sq: Square, us: Color, them: Color, occ: u64, from: Square, to: Square, cap_sq: Square) -> bool {
+    let cap_bit: u64 = cap_sq.bit()
+    let occ_after: u64 = (occ ^ from.bit() ^ cap_bit) | to.bit()
+    let their_bb_after: u64 = pos.color_bb(them) ^ cap_bit
+    let kidx: u64 = king_sq.raw.to_u64()
+    let pawn_mask: u64 = match them {
+        .White => BLACK_PAWN_ATTACKS[kidx],
+        .Black => WHITE_PAWN_ATTACKS[kidx],
+    }
+    if (pawn_mask & pos.pawns & their_bb_after) != 0u64 { return false }
+    if (KNIGHT_ATTACKS[kidx] & pos.knights & their_bb_after) != 0u64 { return false }
+    if (KING_ATTACKS[kidx] & pos.kings & their_bb_after) != 0u64 { return false }
+    let ortho_sliders: u64 = (pos.rooks | pos.queens) & their_bb_after
+    if ortho_sliders != 0u64 && (rook_attacks(king_sq, occ_after) & ortho_sliders) != 0u64 { return false }
+    let diag_sliders: u64 = (pos.bishops | pos.queens) & their_bb_after
+    if diag_sliders != 0u64 && (bishop_attacks(king_sq, occ_after) & diag_sliders) != 0u64 { return false }
+    let _ = us
+    true
+}
+
+/// Emit all 4 legal promotion moves (`Q`, `R`, `B`, `N`) for pawn move `from -> to`.
+@inline
+priv fn push_promotions(mut out: MoveList, from: Square, to: Square) {
+    out.push(Move.promote(from, to, .Queen))
+    out.push(Move.promote(from, to, .Rook))
+    out.push(Move.promote(from, to, .Bishop))
+    out.push(Move.promote(from, to, .Knight))
+}
+
+/// Generate all 100% legal FIDE moves for `pos` into `out` with zero heap allocations.
+pub fn generate_legal_moves_into(pos: Position, mut out: MoveList) {
+    out.clear()
+    let us: Color = pos.turn
+    let them: Color = us.flip()
+    let us_bb: u64 = pos.color_bb(us)
+    let them_bb: u64 = pos.color_bb(them)
+    let occ: u64 = us_bb | them_bb
+
+    let king_sq: Square = match pos.king_square(us) {
+        .Some(sq) => sq,
+        .None => return,
+    }
+    let king_bit: u64 = king_sq.bit()
+
+    // 1. Checkers and check count
+    let checkers: u64 = attackers_to_occ(pos, king_sq, them, occ)
+    let num_checkers: u64 = checkers.popcount()
+
+    // 2. Legal king moves (removing our king from occupancy so it cannot step backward along a check ray)
+    let occ_no_king: u64 = occ ^ king_bit
+    let king_targets: u64 = KING_ATTACKS[king_sq.raw.to_u64()] & ~us_bb
+    let rem_k: u64 = king_targets
+    while rem_k != 0u64 {
+        let to_sq: Square = sq_unchecked(rem_k.trailing_zeros().to_u8())
+        if !is_square_attacked_occ(pos, to_sq, them, occ_no_king) {
+            out.push(Move.normal(king_sq, to_sq))
+        }
+        rem_k = rem_k.clear_lowest()
+    }
+
+    // Double check: ONLY king moves are legal!
+    if num_checkers >= 2u64 {
+        return
+    }
+
+    // 3. Castling (only legal when not in check)
+    if num_checkers == 0u64 {
+        match us {
+            .White => {
+                if pos.castling.has_wk() && king_sq == SQ_E1 && (pos.rooks & pos.white & SQ_H1.bit()) != 0u64 {
+                    if (occ & 0x0000_0000_0000_0060u64) == 0u64
+                        && !is_square_attacked_occ(pos, SQ_F1, .Black, occ)
+                        && !is_square_attacked_occ(pos, SQ_G1, .Black, occ)
+                    {
+                        out.push(Move.castle(SQ_E1, SQ_G1, true))
+                    }
+                }
+                if pos.castling.has_wq() && king_sq == SQ_E1 && (pos.rooks & pos.white & SQ_A1.bit()) != 0u64 {
+                    if (occ & 0x0000_0000_0000_000Eu64) == 0u64
+                        && !is_square_attacked_occ(pos, SQ_D1, .Black, occ)
+                        && !is_square_attacked_occ(pos, SQ_C1, .Black, occ)
+                    {
+                        out.push(Move.castle(SQ_E1, SQ_C1, false))
+                    }
+                }
+            },
+            .Black => {
+                if pos.castling.has_bk() && king_sq == SQ_E8 && (pos.rooks & pos.black & SQ_H8.bit()) != 0u64 {
+                    if (occ & 0x6000_0000_0000_0000u64) == 0u64
+                        && !is_square_attacked_occ(pos, SQ_F8, .White, occ)
+                        && !is_square_attacked_occ(pos, SQ_G8, .White, occ)
+                    {
+                        out.push(Move.castle(SQ_E8, SQ_G8, true))
+                    }
+                }
+                if pos.castling.has_bq() && king_sq == SQ_E8 && (pos.rooks & pos.black & SQ_A8.bit()) != 0u64 {
+                    if (occ & 0x0E00_0000_0000_0000u64) == 0u64
+                        && !is_square_attacked_occ(pos, SQ_D8, .White, occ)
+                        && !is_square_attacked_occ(pos, SQ_C8, .White, occ)
+                    {
+                        out.push(Move.castle(SQ_E8, SQ_C8, false))
+                    }
+                }
+            },
+        }
+    }
+
+    // 4. Target mask for non-king moves: if in single check, must capture checker or block ray
+    let target_mask: u64 = if num_checkers == 1u64 {
+        let checker_sq: Square = sq_unchecked(checkers.trailing_zeros().to_u8())
+        checkers | between_squares(king_sq, checker_sq)
+    } else {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    }
+
+    // 5. Compute bitboard of our pieces absolutely pinned to king_sq
+    let ortho_sliders: u64 = (pos.rooks | pos.queens) & them_bb
+    let diag_sliders: u64 = (pos.bishops | pos.queens) & them_bb
+    let pinned: u64 = 0u64
+    if ortho_sliders != 0u64 {
+        let direct_r: u64 = rook_attacks(king_sq, occ)
+        let blockers_r: u64 = direct_r & us_bb
+        if blockers_r != 0u64 {
+            let pinners_r: u64 = (rook_attacks(king_sq, occ ^ blockers_r) ^ direct_r) & ortho_sliders
+            let rem_pr: u64 = pinners_r
+            while rem_pr != 0u64 {
+                let psq: Square = sq_unchecked(rem_pr.trailing_zeros().to_u8())
+                pinned = pinned | (between_squares(king_sq, psq) & blockers_r)
+                rem_pr = rem_pr.clear_lowest()
+            }
+        }
+    }
+    if diag_sliders != 0u64 {
+        let direct_b: u64 = bishop_attacks(king_sq, occ)
+        let blockers_b: u64 = direct_b & us_bb
+        if blockers_b != 0u64 {
+            let pinners_b: u64 = (bishop_attacks(king_sq, occ ^ blockers_b) ^ direct_b) & diag_sliders
+            let rem_pb: u64 = pinners_b
+            while rem_pb != 0u64 {
+                let psq: Square = sq_unchecked(rem_pb.trailing_zeros().to_u8())
+                pinned = pinned | (between_squares(king_sq, psq) & blockers_b)
+                rem_pb = rem_pb.clear_lowest()
+            }
+        }
+    }
+
+    // 6. Pawns (single pushes, double pushes, captures, promotions, en passant)
+    let our_pawns: u64 = pos.pawns & us_bb
+    let empty_bb: u64 = ~occ
+    match us {
+        .White => {
+            let rem_p: u64 = our_pawns
+            while rem_p != 0u64 {
+                let from_raw: u8 = rem_p.trailing_zeros().to_u8()
+                let from_sq: Square = sq_unchecked(from_raw)
+                let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
+                let rank: u8 = from_raw >> 3u8
+
+                // Single push (north = +8)
+                let to_raw: u8 = from_raw + 8u8
+                let to_sq: Square = sq_unchecked(to_raw)
+                let to_bit: u64 = to_sq.bit()
+                if (empty_bb & to_bit) != 0u64 {
+                    if (target_mask & to_bit) != 0u64 && (!is_pinned || aligned_squares(king_sq, from_sq, to_sq)) {
+                        if rank == 6u8 {
+                            push_promotions(mut out, from_sq, to_sq)
+                        } else {
+                            out.push(Move.normal(from_sq, to_sq))
+                        }
+                    }
+                    // Double push from rank 2 (index 1)
+                    if rank == 1u8 {
+                        let to2_sq: Square = sq_unchecked(from_raw + 16u8)
+                        let to2_bit: u64 = to2_sq.bit()
+                        if (empty_bb & to2_bit) != 0u64 && (target_mask & to2_bit) != 0u64
+                            && (!is_pinned || aligned_squares(king_sq, from_sq, to2_sq))
+                        {
+                            out.push(Move.double_push(from_sq, to2_sq))
+                        }
+                    }
+                }
+
+                // Captures (including capture-promotions)
+                let caps: u64 = WHITE_PAWN_ATTACKS[from_raw.to_u64()] & them_bb & target_mask
+                let rem_c: u64 = caps
+                while rem_c != 0u64 {
+                    let cap_sq: Square = sq_unchecked(rem_c.trailing_zeros().to_u8())
+                    if !is_pinned || aligned_squares(king_sq, from_sq, cap_sq) {
+                        if rank == 6u8 {
+                            push_promotions(mut out, from_sq, cap_sq)
+                        } else {
+                            out.push(Move.normal(from_sq, cap_sq))
+                        }
+                    }
+                    rem_c = rem_c.clear_lowest()
+                }
+
+                rem_p = rem_p.clear_lowest()
+            }
+
+            // White en passant captures (target on rank 6 -> captured black pawn on ep - 8)
+            if pos.ep_square is .Some(ep_sq) {
+                let cap_sq: Square = sq_unchecked(ep_sq.raw - 8u8)
+                let ep_sources: u64 = BLACK_PAWN_ATTACKS[ep_sq.raw.to_u64()] & our_pawns
+                let rem_ep: u64 = ep_sources
+                while rem_ep != 0u64 {
+                    let from_sq: Square = sq_unchecked(rem_ep.trailing_zeros().to_u8())
+                    if is_ep_legal(pos, king_sq, .White, .Black, occ, from_sq, ep_sq, cap_sq) {
+                        out.push(Move.en_passant(from_sq, ep_sq))
+                    }
+                    rem_ep = rem_ep.clear_lowest()
+                }
+            }
+        },
+        .Black => {
+            let rem_p: u64 = our_pawns
+            while rem_p != 0u64 {
+                let from_raw: u8 = rem_p.trailing_zeros().to_u8()
+                let from_sq: Square = sq_unchecked(from_raw)
+                let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
+                let rank: u8 = from_raw >> 3u8
+
+                // Single push (south = -8)
+                let to_raw: u8 = from_raw - 8u8
+                let to_sq: Square = sq_unchecked(to_raw)
+                let to_bit: u64 = to_sq.bit()
+                if (empty_bb & to_bit) != 0u64 {
+                    if (target_mask & to_bit) != 0u64 && (!is_pinned || aligned_squares(king_sq, from_sq, to_sq)) {
+                        if rank == 1u8 {
+                            push_promotions(mut out, from_sq, to_sq)
+                        } else {
+                            out.push(Move.normal(from_sq, to_sq))
+                        }
+                    }
+                    // Double push from rank 7 (index 6)
+                    if rank == 6u8 {
+                        let to2_sq: Square = sq_unchecked(from_raw - 16u8)
+                        let to2_bit: u64 = to2_sq.bit()
+                        if (empty_bb & to2_bit) != 0u64 && (target_mask & to2_bit) != 0u64
+                            && (!is_pinned || aligned_squares(king_sq, from_sq, to2_sq))
+                        {
+                            out.push(Move.double_push(from_sq, to2_sq))
+                        }
+                    }
+                }
+
+                // Captures (including capture-promotions)
+                let caps: u64 = BLACK_PAWN_ATTACKS[from_raw.to_u64()] & them_bb & target_mask
+                let rem_c: u64 = caps
+                while rem_c != 0u64 {
+                    let cap_sq: Square = sq_unchecked(rem_c.trailing_zeros().to_u8())
+                    if !is_pinned || aligned_squares(king_sq, from_sq, cap_sq) {
+                        if rank == 1u8 {
+                            push_promotions(mut out, from_sq, cap_sq)
+                        } else {
+                            out.push(Move.normal(from_sq, cap_sq))
+                        }
+                    }
+                    rem_c = rem_c.clear_lowest()
+                }
+
+                rem_p = rem_p.clear_lowest()
+            }
+
+            // Black en passant captures (target on rank 3 -> captured white pawn on ep + 8)
+            if pos.ep_square is .Some(ep_sq) {
+                let cap_sq: Square = sq_unchecked(ep_sq.raw + 8u8)
+                let ep_sources: u64 = WHITE_PAWN_ATTACKS[ep_sq.raw.to_u64()] & our_pawns
+                let rem_ep: u64 = ep_sources
+                while rem_ep != 0u64 {
+                    let from_sq: Square = sq_unchecked(rem_ep.trailing_zeros().to_u8())
+                    if is_ep_legal(pos, king_sq, .Black, .White, occ, from_sq, ep_sq, cap_sq) {
+                        out.push(Move.en_passant(from_sq, ep_sq))
+                    }
+                    rem_ep = rem_ep.clear_lowest()
+                }
+            }
+        },
+    }
+
+    // 7. Knights (a pinned knight can NEVER legally move)
+    let legal_dests: u64 = (~us_bb) & target_mask
+    let rem_n: u64 = pos.knights & us_bb & ~pinned
+    while rem_n != 0u64 {
+        let from_raw: u8 = rem_n.trailing_zeros().to_u8()
+        let from_sq: Square = sq_unchecked(from_raw)
+        let att: u64 = KNIGHT_ATTACKS[from_raw.to_u64()] & legal_dests
+        let rem_t: u64 = att
+        while rem_t != 0u64 {
+            out.push(Move.normal(from_sq, sq_unchecked(rem_t.trailing_zeros().to_u8())))
+            rem_t = rem_t.clear_lowest()
+        }
+        rem_n = rem_n.clear_lowest()
+    }
+
+    // 8. Bishops + Queens (diagonal moves)
+    let rem_b: u64 = (pos.bishops | pos.queens) & us_bb
+    while rem_b != 0u64 {
+        let from_sq: Square = sq_unchecked(rem_b.trailing_zeros().to_u8())
+        let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
+        let att: u64 = bishop_attacks(from_sq, occ) & legal_dests
+        let rem_t: u64 = att
+        while rem_t != 0u64 {
+            let to_sq: Square = sq_unchecked(rem_t.trailing_zeros().to_u8())
+            if !is_pinned || aligned_squares(king_sq, from_sq, to_sq) {
+                out.push(Move.normal(from_sq, to_sq))
+            }
+            rem_t = rem_t.clear_lowest()
+        }
+        rem_b = rem_b.clear_lowest()
+    }
+
+    // 9. Rooks + Queens (orthogonal moves)
+    let rem_r: u64 = (pos.rooks | pos.queens) & us_bb
+    while rem_r != 0u64 {
+        let from_sq: Square = sq_unchecked(rem_r.trailing_zeros().to_u8())
+        let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
+        let att: u64 = rook_attacks(from_sq, occ) & legal_dests
+        let rem_t: u64 = att
+        while rem_t != 0u64 {
+            let to_sq: Square = sq_unchecked(rem_t.trailing_zeros().to_u8())
+            if !is_pinned || aligned_squares(king_sq, from_sq, to_sq) {
+                out.push(Move.normal(from_sq, to_sq))
+            }
+            rem_t = rem_t.clear_lowest()
+        }
+        rem_r = rem_r.clear_lowest()
+    }
+}
+
+/// Generate all legal moves for `pos` as a newly allocated `Vec<Move>`.
+pub fn generate_legal_moves(pos: Position) -> Vec<Move> {
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    list.to_vec()
+}
+
+/// Toggle `bit` in the role bitboard of `pos` corresponding to `role`.
+@inline
+priv fn toggle_role_bit(mut pos: Position, role: Role, bit: u64) {
+    match role {
+        .Pawn => { pos.pawns = pos.pawns ^ bit },
+        .Knight => { pos.knights = pos.knights ^ bit },
+        .Bishop => { pos.bishops = pos.bishops ^ bit },
+        .Rook => { pos.rooks = pos.rooks ^ bit },
+        .Queen => { pos.queens = pos.queens ^ bit },
+        .King => { pos.kings = pos.kings ^ bit },
+    }
+}
+
+/// Toggle `bit` in the color bitboard of `pos` corresponding to `color`.
+@inline
+priv fn toggle_color_bit(mut pos: Position, color: Color, bit: u64) {
+    match color {
+        .White => { pos.white = pos.white ^ bit },
+        .Black => { pos.black = pos.black ^ bit },
+    }
+}
+
+/// Find the piece role occupying `bit` (precondition: `bit` is occupied in `pos`).
+@inline
+priv fn role_at_bit(pos: Position, bit: u64) -> Role {
+    if (pos.pawns & bit) != 0u64 {
+        .Pawn
+    } else if (pos.knights & bit) != 0u64 {
+        .Knight
+    } else if (pos.bishops & bit) != 0u64 {
+        .Bishop
+    } else if (pos.rooks & bit) != 0u64 {
+        .Rook
+    } else if (pos.queens & bit) != 0u64 {
+        .Queen
+    } else {
+        .King
+    }
+}
+
+/// Apply a legal move `mv` to `pos`, returning the resulting `Position` with incrementally
+/// updated bitboards, castling rights, en passant square, clocks, and 64-bit Zobrist hash.
+///
+/// Executes with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn play_move(pos: Position, mv: Move) -> Position {
+    let next: Position = pos
+    let us: Color = pos.turn
+    let them: Color = us.flip()
+    let from: Square = mv.from
+    let to: Square = mv.to
+    let from_bit: u64 = from.bit()
+    let to_bit: u64 = to.bit()
+    let moved_role: Role = role_at_bit(pos, from_bit)
+
+    let h: u64 = pos.zobrist_hash
+    h = h ^ zobrist_castling_key(pos.castling)
+    if pos.ep_square is .Some(old_ep) {
+        h = h ^ zobrist_ep_key(old_ep.file())
+    }
+
+    // Remove moving piece from origin
+    toggle_role_bit(mut next, moved_role, from_bit)
+    toggle_color_bit(mut next, us, from_bit)
+    h = h ^ zobrist_piece_key(us, moved_role, from)
+
+    // Handle capture (en passant or regular)
+    let is_capture: bool = false
+    if mv.flag == .EnPassant {
+        is_capture = true
+        let cap_sq: Square = sq_unchecked(if us == .White { to.raw - 8u8 } else { to.raw + 8u8 })
+        let cap_bit: u64 = cap_sq.bit()
+        next.pawns = next.pawns ^ cap_bit
+        toggle_color_bit(mut next, them, cap_bit)
+        h = h ^ zobrist_piece_key(them, .Pawn, cap_sq)
+    } else if (pos.color_bb(them) & to_bit) != 0u64 {
+        is_capture = true
+        let cap_role: Role = role_at_bit(pos, to_bit)
+        toggle_role_bit(mut next, cap_role, to_bit)
+        toggle_color_bit(mut next, them, to_bit)
+        h = h ^ zobrist_piece_key(them, cap_role, to)
+    }
+
+    // Place moving (or promoted) piece on destination
+    let placed_role: Role = if mv.flag == .Promotion {
+        mv.promotion ?? .Queen
+    } else {
+        moved_role
+    }
+    toggle_role_bit(mut next, placed_role, to_bit)
+    toggle_color_bit(mut next, us, to_bit)
+    h = h ^ zobrist_piece_key(us, placed_role, to)
+
+    // Handle castling rook movement
+    if mv.flag == .KingCastle {
+        let r_from: Square = if us == .White { SQ_H1 } else { SQ_H8 }
+        let r_to: Square = if us == .White { SQ_F1 } else { SQ_F8 }
+        let r_mask: u64 = r_from.bit() | r_to.bit()
+        next.rooks = next.rooks ^ r_mask
+        toggle_color_bit(mut next, us, r_mask)
+        h = h ^ zobrist_piece_key(us, .Rook, r_from) ^ zobrist_piece_key(us, .Rook, r_to)
+    } else if mv.flag == .QueenCastle {
+        let r_from: Square = if us == .White { SQ_A1 } else { SQ_A8 }
+        let r_to: Square = if us == .White { SQ_D1 } else { SQ_D8 }
+        let r_mask: u64 = r_from.bit() | r_to.bit()
+        next.rooks = next.rooks ^ r_mask
+        toggle_color_bit(mut next, us, r_mask)
+        h = h ^ zobrist_piece_key(us, .Rook, r_from) ^ zobrist_piece_key(us, .Rook, r_to)
+    }
+
+    // Update castling rights (handles king moves, rook moves, and rook captures on corner squares)
+    let new_castle: u8 = pos.castling.bits & CASTLING_MASK[from.raw.to_u64()] & CASTLING_MASK[to.raw.to_u64()]
+    next.castling = CastlingRights { bits: new_castle }
+    h = h ^ zobrist_castling_key(next.castling)
+
+    // Update en passant square
+    if mv.flag == .DoublePawnPush {
+        let ep_sq: Square = sq_unchecked(if us == .White { from.raw + 8u8 } else { from.raw - 8u8 })
+        next.ep_square = .Some(ep_sq)
+        h = h ^ zobrist_ep_key(ep_sq.file())
+    } else {
+        next.ep_square = .None
+    }
+
+    // Switch side to move and update clocks
+    next.turn = them
+    h = h ^ zobrist_side_key()
+    if moved_role == .Pawn || is_capture {
+        next.halfmove_clock = 0u32
+    } else {
+        next.halfmove_clock = pos.halfmove_clock + 1u32
+    }
+    if us == .Black {
+        next.fullmove_number = pos.fullmove_number + 1u32
+    }
+    next.zobrist_hash = h
+    next
+}
+
+/// Validate that `mv` is legal in `pos` before applying it, failing with `ChessError.IllegalMove` otherwise.
+pub fn play_legal_move(pos: Position, mv: Move) -> Position fails { ChessError } {
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    if !list.contains(mv) {
+        fail .IllegalMove
+    }
+    play_move(pos, mv)
+}
+
+/// True iff `pos` has at least one legal en passant capture available right now.
+pub fn has_legal_ep_capture(pos: Position) -> bool {
+    let ep_sq: Square = match pos.ep_square {
+        .Some(sq) => sq,
+        .None => return false,
+    }
+    let us: Color = pos.turn
+    let them: Color = us.flip()
+    let king_sq: Square = match pos.king_square(us) {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let occ: u64 = pos.occupied()
+    let our_pawns: u64 = pos.pawns & pos.color_bb(us)
+    let (cap_sq, sources): (Square, u64) = match us {
+        .White => (sq_unchecked(ep_sq.raw - 8u8), BLACK_PAWN_ATTACKS[ep_sq.raw.to_u64()] & our_pawns),
+        .Black => (sq_unchecked(ep_sq.raw + 8u8), WHITE_PAWN_ATTACKS[ep_sq.raw.to_u64()] & our_pawns),
+    }
+    let rem: u64 = sources
+    while rem != 0u64 {
+        let from_sq: Square = sq_unchecked(rem.trailing_zeros().to_u8())
+        if is_ep_legal(pos, king_sq, us, them, occ, from_sq, ep_sq, cap_sq) {
+            return true
+        }
+        rem = rem.clear_lowest()
+    }
+    false
+}
+
+/// FIDE Article 9.2 repetition Zobrist key: includes the en passant file only when a legal
+/// en passant capture actually exists in `pos`.
+pub fn zobrist_repetition_key(pos: Position) -> u64 {
+    match pos.ep_square {
+        .Some(ep) => {
+            if has_legal_ep_capture(pos) {
+                pos.zobrist_hash
+            } else {
+                pos.zobrist_hash ^ zobrist_ep_key(ep.file())
+            }
+        },
+        .None => pos.zobrist_hash,
+    }
+}
+
+/// True iff neither side has sufficient material to ever deliver checkmate
+/// (K vs K, K+N vs K, K+B vs K, or kings plus bishops all on the same square color).
+pub fn is_insufficient_material(pos: Position) -> bool {
+    if pos.pawns != 0u64 || pos.rooks != 0u64 || pos.queens != 0u64 {
+        return false
+    }
+    let num_knights: u64 = pos.knights.popcount()
+    let num_bishops: u64 = pos.bishops.popcount()
+    let total_minors: u64 = num_knights + num_bishops
+    if total_minors <= 1u64 {
+        return true
+    }
+    // Only bishops remain and all bishops share one square color (light or dark)
+    if num_knights == 0u64 {
+        let has_light: bool = (pos.bishops & LIGHT_SQUARES) != 0u64
+        let has_dark: bool = (pos.bishops & DARK_SQUARES) != 0u64
+        if !has_light || !has_dark {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluate the FIDE terminal or ongoing status of `pos` (zero heap allocations).
+pub fn game_status(pos: Position) -> GameStatus {
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    if list.len == 0u64 {
+        if is_in_check(pos) {
+            return .Checkmate { winner: pos.turn.flip() }
+        }
+        return .Stalemate
+    }
+    if pos.halfmove_clock >= 150u32 {
+        return .SeventyFiveMoveRule
+    }
+    if is_insufficient_material(pos) {
+        return .InsufficientMaterial
+    }
+    if pos.halfmove_clock >= 100u32 {
+        return .FiftyMoveRule
+    }
+    .Playing
+}
+
+/// Count exact legal move-tree leaf nodes at `depth` plies from `pos` (Perft).
+///
+/// Uses bulk counting at `depth == 1` and stack-only `MoveList` buffers; verified under
+/// `@budget(max_heap_allocs: 0)`.
+pub fn perft(pos: Position, depth: u64) -> u64 {
+    if depth == 0u64 {
+        return 1u64
+    }
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    if depth == 1u64 {
+        return list.len
+    }
+    let total: u64 = 0u64
+    for i in 0u64..list.len {
+        let next: Position = play_move(pos, list.moves[i])
+        total += perft(next, depth - 1u64)
+    }
+    total
+}
+
+/// Run Perft to `depth` while explicitly verifying `next.zobrist_hash == zobrist_recompute(next)`
+/// at every single visited node (including leaves). Returns `(nodes, all_hashes_exact)`.
+pub fn perft_verify_zobrist(pos: Position, depth: u64) -> (u64, bool) {
+    if pos.zobrist_hash != zobrist_recompute(pos) {
+        return (0u64, false)
+    }
+    if depth == 0u64 {
+        return (1u64, true)
+    }
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    let total: u64 = 0u64
+    let ok: bool = true
+    for i in 0u64..list.len {
+        let next: Position = play_move(pos, list.moves[i])
+        let (sub_n, sub_ok): (u64, bool) = perft_verify_zobrist(next, depth - 1u64)
+        total += sub_n
+        if !sub_ok {
+            ok = false
+        }
+    }
+    (total, ok)
+}
+
+/// Perft divide: return `(root_move, subtree_nodes)` for every legal move at `pos` to `depth`.
+pub fn perft_divide(pos: Position, depth: u64) -> Vec<(Move, u64)> {
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    let out: Vec<(Move, u64)> = Vec.with_capacity<(Move, u64)>(list.len)
+    for i in 0u64..list.len {
+        let mv: Move = list.moves[i]
+        let count: u64 = if depth <= 1u64 {
+            1u64
+        } else {
+            perft(play_move(pos, mv), depth - 1u64)
+        }
+        out.push((mv, count))
+    }
+    out
+}

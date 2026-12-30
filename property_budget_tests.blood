@@ -1,0 +1,180 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for hot-path chess primitives
+/// and `std.Tape` property/fuzz tests verifying invariants across random legal playouts
+/// and arbitrary untrusted byte streams.
+namespace chess_pgn_fen
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_core_hot_paths() -> bool fails { ChessError } {
+    // 1. Zero-alloc FEN byte parsing
+    let start: Position = parse_fen_bytes("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")?
+    let kiwi: Position = parse_fen_bytes("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")?
+    let pos3: Position = parse_fen_bytes("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1")?
+
+    // 2. Zero-alloc legal move generation into stack MoveList
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(start, mut list)
+    let start_cnt: u64 = list.len
+
+    generate_legal_moves_into(kiwi, mut list)
+    let kiwi_cnt: u64 = list.len
+
+    // 3. Zero-alloc play_move + Zobrist recompute + is_in_check + game_status
+    let u_e4: UciMove = parse_uci_move_bytes("e2e4")?
+    let m_e4: Move = u_e4.to_move(start)?
+    let after_e4: Position = play_move(start, m_e4)
+    let z_ok: bool = after_e4.zobrist_hash == zobrist_recompute(after_e4)
+    let chk: bool = is_in_check(after_e4)
+    let st: GameStatus = game_status(after_e4)
+
+    // 4. Zero-alloc SAN byte parser
+    let m_e5: Move = parse_san_bytes(after_e4, "e5")?
+    let after_e5: Position = play_move(after_e4, m_e5)
+
+    // 5. Zero-alloc UCI promotion move parser
+    let u_promo: UciMove = parse_uci_move_bytes("e7e8q")?
+
+    // 6. Zero-alloc Perft (stack-only recursion, 0 heap allocations!)
+    let p_start2: u64 = perft(start, 2u64)
+    let p_pos3_2: u64 = perft(pos3, 2u64)
+
+    start_cnt == 20u64
+        && kiwi_cnt == 48u64
+        && z_ok
+        && !chk
+        && st == .Playing
+        && after_e5.zobrist_hash == zobrist_recompute(after_e5)
+        && u_promo.promotion == .Some(.Queen)
+        && p_start2 == 400u64
+        && p_pos3_2 == 191u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_paths() -> bool {
+    let e1: Result<Position, ChessError> = try parse_fen_bytes("bad fen")
+    let e2: Result<Position, ChessError> = try parse_fen_bytes("4k3/8/8/8/8/8/4K3/4K3 w - - 0 1")
+    let e3: Result<UciMove, ChessError> = try parse_uci_move_bytes("e2e2")
+    let e4: Result<UciMove, ChessError> = try parse_uci_move_bytes("a1h8x")
+    let sp: Position = Position.startpos()
+    let e5: Result<Move, ChessError> = try parse_san_bytes(sp, "Qxh8#")
+    e1.is_err() && e2.is_err() && e3.is_err() && e4.is_err() && e5.is_err()
+}
+
+test "budget: parse_fen_bytes, movegen, play_move, perft, parse_uci_move, parse_san, is_in_check use 0 heap allocs" {
+    assert zero_alloc_core_hot_paths()?
+    assert zero_alloc_error_paths()
+}
+
+// --- `std.Tape` Property Tests ---
+
+/// Run a random legal playout from `start_pos` for up to `max_plies`, verifying SAN, UCI, FEN,
+/// Zobrist, and PGN roundtrip invariants at every step.
+priv fn verify_random_playout(mut t: std.Tape, start_pos: Position, max_plies: u64) fails { ChessError } {
+    let pos: Position = start_pos
+    let pgn_moves: Vec<PgnMoveNode> = Vec.new<PgnMoveNode>()
+    let list: MoveList = MoveList.new()
+
+    for _ in 0u64..max_plies {
+        generate_legal_moves_into(pos, mut list)
+        if list.len == 0u64 { break }
+        let idx: u64 = t.pick(list.len)
+        let mv: Move = list.moves[idx]
+
+        // Invariant 1: move_to_san -> parse_san == mv
+        let san: str = move_to_san(pos, mv)?
+        let parsed_san: Move = parse_san(pos, san)?
+        assert parsed_san == mv
+
+        // Invariant 2: move_to_uci -> parse_uci_move -> to_move == mv
+        let uci: str = move_to_uci(mv)
+        let parsed_uci: Move = parse_uci_move(uci)?.to_move(pos)?
+        assert parsed_uci == mv
+
+        // Invariant 3: play_move preserves exact incremental Zobrist hash
+        let next: Position = play_move(pos, mv)
+        assert next.zobrist_hash == zobrist_recompute(next)
+
+        // Invariant 4: format_fen -> parse_fen == next (including identical Zobrist hash)
+        let fen: str = format_fen(next)
+        let reparsed_pos: Position = parse_fen(fen)?
+        assert reparsed_pos == next
+
+        pgn_moves.push(PgnMoveNode {
+            san,
+            nags: Vec.new<u8>(),
+            comments: Vec.new<str>(),
+            variations: Vec.new<PgnVariation>(),
+        })
+        pos = next
+    }
+
+    // Invariant 5: PGN format -> parse -> replay reaches identical final position and hash
+    let tags: Vec<PgnTag> = Vec.new<PgnTag>()
+    if start_pos != Position.startpos() {
+        tags.push(PgnTag { name: "SetUp", value: "1" })
+        tags.push(PgnTag { name: "FEN", value: format_fen(start_pos) })
+    }
+    let game: PgnGame = PgnGame {
+        tags,
+        leading_comments: Vec.new<str>(),
+        moves: pgn_moves,
+        result: .Ongoing,
+    }
+    let pgn_text: str = format_pgn(game)
+    let reparsed_game: PgnGame = parse_pgn(pgn_text)?
+    let replay: GameReplay = replay_game(reparsed_game)?
+    assert replay.final_position == pos
+    assert replay.final_position.zobrist_hash == pos.zobrist_hash
+}
+
+test "property: random legal playouts preserve SAN, UCI, FEN, Zobrist, and PGN roundtrip invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    verify_random_playout(mut t, Position.startpos(), 28u64)?
+    let kiwi: Position = parse_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")?
+    verify_random_playout(mut t, kiwi, 20u64)?
+    let pos4: Position = parse_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1")?
+    verify_random_playout(mut t, pos4, 20u64)?
+}
+
+/// Draw a random chess-syntax-biased UTF-8 string of length `0..=max_len`.
+priv fn draw_chess_fuzz_str(mut t: std.Tape, max_len: u64) -> str {
+    let alpha: [u8] = "rnbqkpRNBQKP12345678abcdefgh/- O0x=+#!?$[](){};\"\\ \n"
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? ""
+}
+
+test "fuzz: arbitrary bytes and chess-alphabet inputs never trap any parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let sp: Position = Position.startpos()
+
+    // 1. Completely arbitrary raw bytes `[u8]` (including invalid UTF-8)
+    for _ in 0u64..24u64 {
+        let len: u64 = t.pick(64u64)
+        let raw: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _ in 0u64..len {
+            raw.push(t.pick(256u64).to_u8())
+        }
+        let slice: [u8] = raw.view_of()
+        let _r_fen: Result<Position, ChessError> = try parse_fen_bytes(slice)
+        let _r_san: Result<Move, ChessError> = try parse_san_bytes(sp, slice)
+        let _r_uci: Result<UciMove, ChessError> = try parse_uci_move_bytes(slice)
+    }
+
+    // 2. Chess-alphabet biased strings across FEN, EPD, SAN, PGN, UCI commands & responses
+    for _ in 0u64..24u64 {
+        let s: str = draw_chess_fuzz_str(mut t, 80u64)
+        let _f: Result<Position, ChessError> = try parse_fen(s)
+        let _e: Result<EpdRecord, ChessError> = try parse_epd(s)
+        let _sn: Result<Move, ChessError> = try parse_san(sp, s)
+        let _p1: Result<PgnGame, ChessError> = try parse_pgn(s)
+        let _p2: Result<Vec<PgnGame>, ChessError> = try parse_pgn_games(s)
+        let _uc: Result<UciCommand, ChessError> = try parse_uci_command(s)
+        let _ur: Result<UciResponse, ChessError> = try parse_uci_response(s)
+    }
+    assert true
+}

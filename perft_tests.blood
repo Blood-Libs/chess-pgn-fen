@@ -1,0 +1,189 @@
+/// Exact Perft verification against Chess Programming Wiki (CPW) reference positions,
+/// incremental Zobrist hash parity proofs, and FIDE special-rule edge case tests.
+namespace chess_pgn_fen
+
+test "perft: CPW Initial Position depths 1..4 + Zobrist incremental parity" {
+    let pos: Position = Position.startpos()
+    assert pos.zobrist_hash == zobrist_recompute(pos)
+    assert format_fen(pos) == STARTPOS_FEN
+
+    assert perft(pos, 0u64) == 1u64
+    assert perft(pos, 1u64) == 20u64
+    assert perft(pos, 2u64) == 400u64
+    assert perft(pos, 3u64) == 8902u64
+    assert perft(pos, 4u64) == 197281u64
+
+    let (nodes, z_ok): (u64, bool) = perft_verify_zobrist(pos, 3u64)
+    assert nodes == 8902u64
+    assert z_ok
+
+    // Verify perft_divide sums to exact depth-2 total (400)
+    let div: Vec<(Move, u64)> = perft_divide(pos, 2u64)
+    assert div.len() == 20u64
+    let sum: u64 = 0u64
+    for i in 0u64..div.len() {
+        sum += div[i].1
+    }
+    assert sum == 400u64
+}
+
+test "perft: CPW Position 2 (Kiwipete) depths 1..3 + Zobrist parity" {
+    let kiwipete: Position = parse_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")?
+    assert perft(kiwipete, 1u64) == 48u64
+    assert perft(kiwipete, 2u64) == 2039u64
+    assert perft(kiwipete, 3u64) == 97862u64
+    let (nodes, z_ok): (u64, bool) = perft_verify_zobrist(kiwipete, 2u64)
+    assert nodes == 2039u64
+    assert z_ok
+}
+
+test "perft: CPW Position 3 (en passant horizontal pin) depths 1..4 + Zobrist parity" {
+    let pos3: Position = parse_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1")?
+    assert perft(pos3, 1u64) == 14u64
+    assert perft(pos3, 2u64) == 191u64
+    assert perft(pos3, 3u64) == 2812u64
+    assert perft(pos3, 4u64) == 43238u64
+    let (nodes, z_ok): (u64, bool) = perft_verify_zobrist(pos3, 3u64)
+    assert nodes == 2812u64
+    assert z_ok
+}
+
+test "perft: CPW Position 4 (promotions + castling) and mirrored depths 1..3 + Zobrist parity" {
+    let pos4: Position = parse_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1")?
+    assert perft(pos4, 1u64) == 6u64
+    assert perft(pos4, 2u64) == 264u64
+    assert perft(pos4, 3u64) == 9467u64
+    let (n4, z4): (u64, bool) = perft_verify_zobrist(pos4, 2u64)
+    assert n4 == 264u64
+    assert z4
+
+    let pos4m: Position = parse_fen("r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1")?
+    assert perft(pos4m, 1u64) == 6u64
+    assert perft(pos4m, 2u64) == 264u64
+    assert perft(pos4m, 3u64) == 9467u64
+    let (n4m, z4m): (u64, bool) = perft_verify_zobrist(pos4m, 2u64)
+    assert n4m == 264u64
+    assert z4m
+}
+
+test "perft: CPW Position 5 and Position 6 depths 1..3 + Zobrist parity" {
+    let pos5: Position = parse_fen("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8")?
+    assert perft(pos5, 1u64) == 44u64
+    assert perft(pos5, 2u64) == 1486u64
+    assert perft(pos5, 3u64) == 62379u64
+    let (n5, z5): (u64, bool) = perft_verify_zobrist(pos5, 2u64)
+    assert n5 == 1486u64
+    assert z5
+
+    let pos6: Position = parse_fen("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10")?
+    assert perft(pos6, 1u64) == 46u64
+    assert perft(pos6, 2u64) == 2079u64
+    assert perft(pos6, 3u64) == 89890u64
+    let (n6, z6): (u64, bool) = perft_verify_zobrist(pos6, 2u64)
+    assert n6 == 2079u64
+    assert z6
+}
+
+test "rules: horizontal en passant pin explicitly forbidden, en passant check-evasion allowed" {
+    // Horizontal 5th-rank pin: Ka5, Pb5, black pc5 (just double-pushed from c7), Rh5
+    let pinned_ep: Position = parse_fen("8/8/3p4/KPp4r/1R3p1k/8/4P1P1/8 w - c6 0 2")?
+    let res_pin: Result<Move, ChessError> = try parse_san(pinned_ep, "bxc6")
+    assert res_pin == .Err(.IllegalMove)
+    assert !has_legal_ep_capture(pinned_ep)
+
+    // En passant resolving check by capturing the checking double-pushed pawn:
+    // White Ke4, Pc5; Black Kd8, pd5 (just pushed d7-d5 giving check to Ke4!)
+    let ep_evasion: Position = parse_fen("3k4/8/8/2Pp4/4K3/8/8/8 w - d6 0 1")?
+    assert is_in_check(ep_evasion)
+    assert has_legal_ep_capture(ep_evasion)
+    let ep_mv: Move = parse_san(ep_evasion, "cxd6")?
+    assert ep_mv.flag == .EnPassant
+    let after_ep: Position = play_move(ep_evasion, ep_mv)
+    assert !is_in_check(after_ep)
+    assert after_ep.zobrist_hash == zobrist_recompute(after_ep)
+    assert after_ep.piece_at(Square.from_str("d5")?).is_none()
+    assert after_ep.piece_at(Square.from_str("d6")?) == .Some(Piece { color: .White, role: .Pawn })
+}
+
+test "rules: castling attack checks, b1-attacked queenside castle allowed, rook capture revokes right" {
+    // b1 is attacked by Black rook on b8, but e1/d1/c1 are safe -> White O-O-O MUST be legal!
+    let b1_att: Position = parse_fen("1r2k3/8/8/8/8/8/8/R3K2R w KQ - 0 1")?
+    let q_castle: Move = parse_san(b1_att, "O-O-O")?
+    assert q_castle.flag == .QueenCastle
+    let after_q: Position = play_move(b1_att, q_castle)
+    assert after_q.piece_at(SQ_C1) == .Some(Piece { color: .White, role: .King })
+    assert after_q.piece_at(SQ_D1) == .Some(Piece { color: .White, role: .Rook })
+    assert after_q.castling.is_empty()
+    assert after_q.zobrist_hash == zobrist_recompute(after_q)
+
+    // Transit square f1 attacked by Black rook on f8 -> White O-O MUST be illegal!
+    let f1_att: Position = parse_fen("4kr2/8/8/8/8/8/8/R3K2R w KQ - 0 1")?
+    assert (try parse_san(f1_att, "O-O")) == .Err(.IllegalMove)
+    // Queenside still legal
+    assert (try parse_san(f1_att, "O-O-O")).is_ok()
+
+    // King in check on e1 -> NEITHER castle is legal
+    let in_chk: Position = parse_fen("4r1k1/8/8/8/8/8/8/R3K2R w KQ - 0 1")?
+    assert is_in_check(in_chk)
+    assert (try parse_san(in_chk, "O-O")) == .Err(.IllegalMove)
+    assert (try parse_san(in_chk, "O-O-O")) == .Err(.IllegalMove)
+
+    // Capturing opponent's rook on h8 removes Black's kingside castling right (`k`) immediately!
+    let cap_rook: Position = parse_fen("r3k2r/8/5B2/8/8/8/8/4K3 w kq - 0 1")?
+    let bxh8: Move = parse_san(cap_rook, "Bxh8")?
+    let after_cap: Position = play_move(cap_rook, bxh8)
+    assert !after_cap.castling.has_bk()
+    assert after_cap.castling.has_bq()
+    assert after_cap.zobrist_hash == zobrist_recompute(after_cap)
+}
+
+test "rules: double check permits only king moves and forbids stepping backward along check ray" {
+    // White Ke1 checked simultaneously by Black Re8 AND Black Nc2; White has Qa4/Rd1 which cannot move
+    let dbl: Position = parse_fen("4r1k1/8/8/8/Q7/8/2n5/3RK3 w - - 0 1")?
+    assert is_in_check(dbl)
+    let moves: Vec<Move> = generate_legal_moves(dbl)
+    // Only Kf1 and Kf2 are legal (d1 occupied, d2 attacked by Re8? no d2 is safe! Let's check: Nc2 attacks e1, e3, d4, b4, a3, a1, not d2!)
+    // Actually Kd2 is legal, Kf1 is legal, Kf2 is legal, e2 is attacked by Re8!
+    assert moves.len() == 3u64
+    for i in 0u64..moves.len() {
+        assert moves[i].from == SQ_E1
+    }
+
+    // King cannot step backward along rook check ray (Ke2 checked by Re8 cannot step to e1!)
+    let ray_pos: Position = parse_fen("4r1k1/8/8/8/8/8/4K3/8 w - - 0 1")?
+    assert (try parse_san(ray_pos, "Ke1")) == .Err(.IllegalMove)
+    assert (try parse_san(ray_pos, "Ke3")) == .Err(.IllegalMove)
+    assert (try parse_san(ray_pos, "Kd2")).is_ok()
+}
+
+test "rules: terminal statuses (checkmate, stalemate, insufficient material, 50-move, 75-move)" {
+    // Fool's Mate -> Checkmate { winner: .Black }
+    let p: Position = Position.startpos()
+    p = play_move(p, parse_san(p, "f3")?)
+    p = play_move(p, parse_san(p, "e5")?)
+    p = play_move(p, parse_san(p, "g4")?)
+    p = play_move(p, parse_san(p, "Qh4#")?)
+    assert game_status(p) == .Checkmate { winner: .Black }
+
+    // Stalemate: Black Ka8, White Kb6 & Qc7 (Black to move, not in check, 0 legal moves)
+    let stale: Position = parse_fen("k7/2Q5/1K6/8/8/8/8/8 b - - 0 1")?
+    assert !is_in_check(stale)
+    assert game_status(stale) == .Stalemate
+
+    // Insufficient material: K vs K, K+N vs K, K+B vs K, K+B vs K+B same color
+    assert game_status(parse_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1")?) == .InsufficientMaterial
+    assert game_status(parse_fen("4k3/8/8/8/8/8/4N3/4K3 w - - 0 1")?) == .InsufficientMaterial
+    assert game_status(parse_fen("4k3/8/8/8/8/8/4B3/4K3 w - - 0 1")?) == .InsufficientMaterial
+    // White Bc1 (dark: f=2,r=0 -> even) and Black Bf8 (dark: f=5,r=7 -> even): same color -> Insufficient!
+    assert game_status(parse_fen("4kb2/8/8/8/8/8/8/2B1K3 w - - 0 1")?) == .InsufficientMaterial
+    // White Bf1 (light: f=5,r=0 -> odd) and Black Bf8 (dark: f=5,r=7 -> even): opposite color -> Playing!
+    assert game_status(parse_fen("4kb2/8/8/8/8/8/8/4KB2 w - - 0 1")?) == .Playing
+
+    // 50-move rule (halfmove_clock = 100) vs 75-move automatic draw (halfmove_clock = 150)
+    assert game_status(parse_fen("k7/8/8/8/8/8/4R3/4K3 w - - 100 60")?) == .FiftyMoveRule
+    assert game_status(parse_fen("k7/8/8/8/8/8/4R3/4K3 w - - 150 85")?) == .SeventyFiveMoveRule
+
+    // FIDE Art. 9.6.2: checkmate on move 75 (halfmove 150) is STILL checkmate, not draw!
+    let mate150: Position = parse_fen("k7/1Q6/1K6/8/8/8/8/8 b - - 150 90")?
+    assert game_status(mate150) == .Checkmate { winner: .White }
+}

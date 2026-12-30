@@ -1,0 +1,266 @@
+/// Standard Algebraic Notation (SAN) parser and canonical FIDE/PGN formatter.
+///
+/// Features exact disambiguation (file `Nbd2`, rank `N1d2`, and dual file+rank `Qh4e1`
+/// when 3+ identical pieces reach the same destination square), castling (`O-O` / `O-O-O`,
+/// with lenient `0-0` / `0-0-0` parsing), captures, promotions (`e8=Q`), and automatic
+/// `+` (check) / `#` (checkmate) suffix generation.
+namespace chess_pgn_fen
+
+/// Parse a SAN move byte slice in `pos` with zero heap allocations.
+///
+/// Accepts canonical FIDE/PGN SAN (`e4`, `Nf3`, `exd5`, `Nbd2`, `N1d2`, `Qh4e1`,
+/// `O-O`, `O-O-O`, `e8=Q+`, `Qh5#`) as well as lenient `0-0`/`0-0-0` castling and
+/// optional trailing check/mate markers (`+`, `#`).
+pub fn parse_san_bytes(pos: Position, bytes: [u8]) -> Move fails { ChessError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 { fail .Empty }
+
+    // Strip optional trailing check/mate markers ('+' = 43, '#' = 35)
+    let end: u64 = n
+    if end > 0u64 && (bytes[end - 1u64] == 43u8 || bytes[end - 1u64] == 35u8) {
+        end -= 1u64
+        // Allow historical double-check '++'
+        if end > 0u64 && bytes[end] == 43u8 && bytes[end - 1u64] == 43u8 {
+            end -= 1u64
+        }
+    }
+    if end == 0u64 { fail .InvalidSan { at: 0u64 } }
+
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+
+    // Castling: O-O / 0-0 / O-O-O / 0-0-0
+    if end == 3u64
+        && (bytes[0u64] == 79u8 || bytes[0u64] == 48u8)
+        && bytes[1u64] == 45u8
+        && (bytes[2u64] == 79u8 || bytes[2u64] == 48u8)
+    {
+        for i in 0u64..list.len {
+            if list.moves[i].flag == .KingCastle {
+                return list.moves[i]
+            }
+        }
+        fail .IllegalMove
+    }
+    if end == 5u64
+        && (bytes[0u64] == 79u8 || bytes[0u64] == 48u8)
+        && bytes[1u64] == 45u8
+        && (bytes[2u64] == 79u8 || bytes[2u64] == 48u8)
+        && bytes[3u64] == 45u8
+        && (bytes[4u64] == 79u8 || bytes[4u64] == 48u8)
+    {
+        for i in 0u64..list.len {
+            if list.moves[i].flag == .QueenCastle {
+                return list.moves[i]
+            }
+        }
+        fail .IllegalMove
+    }
+
+    // Determine moving piece role
+    let start: u64 = 0u64
+    let role: Role = match bytes[0u64] {
+        78u8 => { start = 1u64; .Knight },
+        66u8 => { start = 1u64; .Bishop },
+        82u8 => { start = 1u64; .Rook },
+        81u8 => { start = 1u64; .Queen },
+        75u8 => { start = 1u64; .King },
+        b if b >= 97u8 && b <= 104u8 => .Pawn,
+        _ => fail .InvalidSan { at: 0u64 },
+    }
+
+    // Parse optional pawn promotion suffix (=Q, =R, =B, =N, or lenient Q/R/B/N without '=')
+    let promo: Option<Role> = .None
+    if end > start {
+        let last: u8 = bytes[end - 1u64]
+        let maybe_promo: Option<Role> = match last {
+            81u8 => .Some(.Queen),
+            82u8 => .Some(.Rook),
+            66u8 => .Some(.Bishop),
+            78u8 => .Some(.Knight),
+            _ => .None,
+        }
+        if maybe_promo is .Some(pr) {
+            if role != .Pawn {
+                fail .InvalidSan { at: end - 1u64 }
+            }
+            promo = .Some(pr)
+            end -= 1u64
+            if end > start && bytes[end - 1u64] == 61u8 {
+                end -= 1u64
+            }
+        }
+    }
+
+    // Destination square sits at bytes[end-2..end]
+    if end < start + 2u64 {
+        fail .InvalidSan { at: start }
+    }
+    let to_sq: Square = try {
+        Square.parse_bytes_at(bytes, end - 2u64)?
+    } catch {
+        _ => fail .InvalidSan { at: end - 2u64 },
+    }
+    let mid_end: u64 = end - 2u64
+
+    // Optional capture marker 'x' (120u8)
+    let has_capture_x: bool = false
+    if mid_end > start && bytes[mid_end - 1u64] == 120u8 {
+        has_capture_x = true
+        mid_end -= 1u64
+    }
+
+    // Optional disambiguation (file, rank, or both file+rank)
+    let from_file: Option<u8> = .None
+    let from_rank: Option<u8> = .None
+    let disambig_len: u64 = mid_end - start
+    if disambig_len == 1u64 {
+        let db: u8 = bytes[start]
+        if db >= 97u8 && db <= 104u8 {
+            from_file = .Some(db - 97u8)
+        } else if db >= 49u8 && db <= 56u8 {
+            if role == .Pawn { fail .InvalidSan { at: start } }
+            from_rank = .Some(db - 49u8)
+        } else {
+            fail .InvalidSan { at: start }
+        }
+    } else if disambig_len == 2u64 {
+        let f_b: u8 = bytes[start]
+        let r_b: u8 = bytes[start + 1u64]
+        if f_b < 97u8 || f_b > 104u8 || r_b < 49u8 || r_b > 56u8 {
+            fail .InvalidSan { at: start }
+        }
+        if role == .Pawn { fail .InvalidSan { at: start } }
+        from_file = .Some(f_b - 97u8)
+        from_rank = .Some(r_b - 49u8)
+    } else if disambig_len > 2u64 {
+        fail .InvalidSan { at: start }
+    }
+
+    // Match against all legal moves in `pos`
+    let opp_bb: u64 = pos.color_bb(pos.turn.flip())
+    let matched: Option<Move> = .None
+    let match_count: u64 = 0u64
+
+    for i in 0u64..list.len {
+        let mv: Move = list.moves[i]
+        if mv.flag == .KingCastle || mv.flag == .QueenCastle { continue }
+        if mv.to != to_sq { continue }
+        if mv.promotion != promo { continue }
+        let mv_role: Role = role_at_bit(pos, mv.from.bit())
+        if mv_role != role { continue }
+        if from_file is .Some(ff) {
+            if mv.from.file() != ff { continue }
+        }
+        if from_rank is .Some(fr) {
+            if mv.from.rank() != fr { continue }
+        }
+        let is_cap: bool = mv.flag == .EnPassant || (opp_bb & mv.to.bit()) != 0u64
+        if has_capture_x && !is_cap { continue }
+        if role == .Pawn && !has_capture_x && is_cap && from_file.is_none() { continue }
+        matched = .Some(mv)
+        match_count += 1u64
+    }
+
+    if match_count == 0u64 {
+        fail .IllegalMove
+    }
+    if match_count > 1u64 {
+        fail .AmbiguousMove
+    }
+    match matched {
+        .Some(m) => m,
+        .None => fail .IllegalMove,
+    }
+}
+
+/// Parse a Standard Algebraic Notation (SAN) move string in `pos`.
+pub fn parse_san(pos: Position, san: str) -> Move fails { ChessError } {
+    let b: [u8] = san
+    parse_san_bytes(pos, b)?
+}
+
+/// Format a legal `Move` in `pos` into canonical FIDE/PGN Standard Algebraic Notation (SAN),
+/// computing minimal exact disambiguation (`Nbd2`, `N1d2`, `Qh4e1`) and automatic `+`/`#` suffixes.
+pub fn move_to_san(pos: Position, mv: Move) -> str fails { ChessError } {
+    let list: MoveList = MoveList.new()
+    generate_legal_moves_into(pos, mut list)
+    if !list.contains(mv) {
+        fail .IllegalMove
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+
+    if mv.flag == .KingCastle {
+        out.push_str("O-O")
+    } else if mv.flag == .QueenCastle {
+        out.push_str("O-O-O")
+    } else {
+        let moved_role: Role = role_at_bit(pos, mv.from.bit())
+        let opp_bb: u64 = pos.color_bb(pos.turn.flip())
+        let is_cap: bool = mv.flag == .EnPassant || (opp_bb & mv.to.bit()) != 0u64
+
+        if moved_role == .Pawn {
+            if is_cap {
+                out.push_byte(mv.from.file_byte())
+                out.push_byte(120u8)
+            }
+            mv.to.write_bytes(mut out)
+            if mv.promotion is .Some(pr) {
+                out.push_byte(61u8)
+                out.push_byte(pr.to_upper_byte())
+            }
+        } else {
+            out.push_byte(moved_role.to_upper_byte())
+
+            // Exact FIDE/PGN disambiguation across all other legal moves by same piece role to mv.to
+            let any_other: bool = false
+            let same_file: bool = false
+            let same_rank: bool = false
+            for i in 0u64..list.len {
+                let other: Move = list.moves[i]
+                if other.from == mv.from { continue }
+                if other.to != mv.to { continue }
+                if other.flag == .KingCastle || other.flag == .QueenCastle { continue }
+                if role_at_bit(pos, other.from.bit()) == moved_role {
+                    any_other = true
+                    if other.from.file() == mv.from.file() {
+                        same_file = true
+                    }
+                    if other.from.rank() == mv.from.rank() {
+                        same_rank = true
+                    }
+                }
+            }
+            if any_other {
+                if !same_file {
+                    out.push_byte(mv.from.file_byte())
+                } else if !same_rank {
+                    out.push_byte(mv.from.rank_byte())
+                } else {
+                    out.push_byte(mv.from.file_byte())
+                    out.push_byte(mv.from.rank_byte())
+                }
+            }
+
+            if is_cap {
+                out.push_byte(120u8)
+            }
+            mv.to.write_bytes(mut out)
+        }
+    }
+
+    // Automatic check ('+') and checkmate ('#') suffix
+    let next: Position = play_move(pos, mv)
+    if is_in_check(next) {
+        let next_moves: MoveList = MoveList.new()
+        generate_legal_moves_into(next, mut next_moves)
+        if next_moves.len == 0u64 {
+            out.push_byte(35u8)
+        } else {
+            out.push_byte(43u8)
+        }
+    }
+
+    out.to_str() ?? ""
+}

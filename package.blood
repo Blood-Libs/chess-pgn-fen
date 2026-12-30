@@ -1,0 +1,10 @@
+/// Pure Blood 64-bit bitboard chess rules engine, Perft verifier, Zobrist hasher,
+/// FEN/EPD parser & formatter, SAN/PGN (STR, RAV, NAG, comments, multi-game, replay, JSON)
+/// parser & writer, and UCI protocol parser & formatter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "chess_pgn_fen"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

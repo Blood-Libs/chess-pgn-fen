@@ -1,0 +1,639 @@
+/// Forsyth-Edwards Notation (FEN) and Extended Position Description (EPD) parsers and formatters.
+///
+/// `parse_fen_bytes` executes with zero heap allocations (`@budget(max_heap_allocs: 0)`),
+/// validating every FIDE structural invariant (8 ranks of 8 files, exactly one king per side,
+/// no back-rank pawns, consistent castling rights, valid en passant target and captured pawn,
+/// and opponent king not in check).
+namespace chess_pgn_fen
+
+/// Standard FIDE starting position in FEN notation.
+pub const STARTPOS_FEN: str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+/// True iff byte `b` is an ASCII decimal digit (`0..=9`).
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// True iff byte `b` is ASCII horizontal whitespace (`' '` or `'\t'`).
+@inline
+priv fn is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Parse an unsigned decimal `u32` from `bytes[start..end]` with overflow check (`max_val`).
+priv fn parse_u32_slice(bytes: [u8], start: u64, end: u64, max_val: u64) -> Option<u32> {
+    if start >= end { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if !is_digit(b) { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > max_val { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parse the 4 core FEN fields (`pieces active-color castling en-passant`) starting at byte 0
+/// of `bytes`, returning `(position, next_byte_index)` with zero heap allocations.
+priv fn parse_fen_4_fields(bytes: [u8]) -> (Position, u64) fails { ChessError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 { fail .Empty }
+
+    let pos: Position = Position.empty()
+    let i: u64 = 0u64
+
+    // Field 1: Piece placement (ranks 8 down to 1, separated by '/')
+    let rank: u8 = 7u8
+    let file: u8 = 0u8
+    let rank_count: u64 = 1u64
+
+    while i < n && bytes[i] != 32u8 {
+        let b: u8 = bytes[i]
+        if b == 47u8 {
+            if file != 8u8 {
+                fail .InvalidFenFileCount { rank: rank + 1u8, found: file }
+            }
+            if rank == 0u8 {
+                fail .InvalidFenRankCount { found: rank_count + 1u64 }
+            }
+            rank -= 1u8
+            file = 0u8
+            rank_count += 1u64
+        } else if b >= 49u8 && b <= 56u8 {
+            let skip: u8 = b - 48u8
+            if file + skip > 8u8 {
+                fail .InvalidFenFileCount { rank: rank + 1u8, found: file + skip }
+            }
+            file += skip
+        } else {
+            match Piece.from_fen_byte(b) {
+                .Some(p) => {
+                    if file >= 8u8 {
+                        fail .InvalidFenFileCount { rank: rank + 1u8, found: file + 1u8 }
+                    }
+                    let sq: Square = sq_unchecked((rank << 3u8) | file)
+                    let bit: u64 = sq.bit()
+                    match p.color {
+                        .White => { pos.white = pos.white | bit },
+                        .Black => { pos.black = pos.black | bit },
+                    }
+                    match p.role {
+                        .Pawn => { pos.pawns = pos.pawns | bit },
+                        .Knight => { pos.knights = pos.knights | bit },
+                        .Bishop => { pos.bishops = pos.bishops | bit },
+                        .Rook => { pos.rooks = pos.rooks | bit },
+                        .Queen => { pos.queens = pos.queens | bit },
+                        .King => { pos.kings = pos.kings | bit },
+                    }
+                    file += 1u8
+                },
+                .None => fail .InvalidFenPiece { byte: b, at: i },
+            }
+        }
+        i += 1u64
+    }
+
+    if file != 8u8 {
+        fail .InvalidFenFileCount { rank: rank + 1u8, found: file }
+    }
+    if rank_count != 8u64 || rank != 0u8 {
+        fail .InvalidFenRankCount { found: rank_count }
+    }
+
+    // Structural board invariants: 1 king each, no pawns on rank 1 or rank 8
+    let wk_cnt: u64 = (pos.kings & pos.white).popcount()
+    let bk_cnt: u64 = (pos.kings & pos.black).popcount()
+    if wk_cnt != 1u64 || bk_cnt != 1u64 {
+        fail .InvalidKingCount { white: wk_cnt, black: bk_cnt }
+    }
+    let bad_pawns: u64 = pos.pawns & (RANK_1 | RANK_8)
+    if bad_pawns != 0u64 {
+        fail .PawnOnBackRank { square: bad_pawns.trailing_zeros().to_u8() }
+    }
+
+    // Space before Field 2
+    if i >= n || bytes[i] != 32u8 {
+        fail .InvalidFenFieldCount { found: 1u64 }
+    }
+    i += 1u64
+
+    // Field 2: Side to move ('w' or 'b')
+    if i >= n {
+        fail .InvalidFenFieldCount { found: 1u64 }
+    }
+    let side_at: u64 = i
+    if bytes[i] == 119u8 {
+        pos.turn = .White
+    } else if bytes[i] == 98u8 {
+        pos.turn = .Black
+    } else {
+        fail .InvalidFenSideToMove { at: side_at }
+    }
+    i += 1u64
+    if i < n && bytes[i] != 32u8 {
+        fail .InvalidFenSideToMove { at: side_at }
+    }
+
+    // Space before Field 3
+    if i >= n || bytes[i] != 32u8 {
+        fail .InvalidFenFieldCount { found: 2u64 }
+    }
+    i += 1u64
+
+    // Field 3: Castling availability ('-' or unique subset of KQkq)
+    if i >= n {
+        fail .InvalidFenFieldCount { found: 2u64 }
+    }
+    let castle_start: u64 = i
+    let cbits: u8 = 0u8
+    if bytes[i] == 45u8 {
+        i += 1u64
+        if i < n && bytes[i] != 32u8 {
+            fail .InvalidFenCastling { at: castle_start }
+        }
+    } else {
+        let count: u64 = 0u64
+        while i < n && bytes[i] != 32u8 {
+            let b: u8 = bytes[i]
+            let mask: u8 = match b {
+                75u8 => CASTLE_WK,
+                81u8 => CASTLE_WQ,
+                107u8 => CASTLE_BK,
+                113u8 => CASTLE_BQ,
+                _ => fail .InvalidFenCastling { at: i },
+            }
+            if (cbits & mask) != 0u8 {
+                fail .InvalidFenCastling { at: i }
+            }
+            cbits = cbits | mask
+            count += 1u64
+            i += 1u64
+        }
+        if count == 0u64 {
+            fail .InvalidFenCastling { at: castle_start }
+        }
+    }
+    let cr: CastlingRights = CastlingRights { bits: cbits }
+    if cr.has_wk() && ((pos.kings & pos.white & SQ_E1.bit()) == 0u64 || (pos.rooks & pos.white & SQ_H1.bit()) == 0u64) {
+        fail .InvalidFenCastling { at: castle_start }
+    }
+    if cr.has_wq() && ((pos.kings & pos.white & SQ_E1.bit()) == 0u64 || (pos.rooks & pos.white & SQ_A1.bit()) == 0u64) {
+        fail .InvalidFenCastling { at: castle_start }
+    }
+    if cr.has_bk() && ((pos.kings & pos.black & SQ_E8.bit()) == 0u64 || (pos.rooks & pos.black & SQ_H8.bit()) == 0u64) {
+        fail .InvalidFenCastling { at: castle_start }
+    }
+    if cr.has_bq() && ((pos.kings & pos.black & SQ_E8.bit()) == 0u64 || (pos.rooks & pos.black & SQ_A8.bit()) == 0u64) {
+        fail .InvalidFenCastling { at: castle_start }
+    }
+    pos.castling = cr
+
+    // Space before Field 4
+    if i >= n || bytes[i] != 32u8 {
+        fail .InvalidFenFieldCount { found: 3u64 }
+    }
+    i += 1u64
+
+    // Field 4: En passant target square ('-' or valid empty rank-3/rank-6 square with enemy pawn)
+    if i >= n {
+        fail .InvalidFenFieldCount { found: 3u64 }
+    }
+    let ep_start: u64 = i
+    if bytes[i] == 45u8 {
+        pos.ep_square = .None
+        i += 1u64
+        if i < n && bytes[i] != 32u8 {
+            fail .InvalidFenEnPassant { at: ep_start }
+        }
+    } else {
+        if i + 2u64 > n {
+            fail .InvalidFenEnPassant { at: ep_start }
+        }
+        let ep_sq: Square = try {
+            Square.parse_bytes_at(bytes, i)?
+        } catch {
+            ChessError.InvalidSquare { .. } => fail .InvalidFenEnPassant { at: ep_start },
+            _ => fail .InvalidFenEnPassant { at: ep_start },
+        }
+        i += 2u64
+        if i < n && bytes[i] != 32u8 {
+            fail .InvalidFenEnPassant { at: ep_start }
+        }
+        let expected_rank: u8 = match pos.turn {
+            .White => 5u8,
+            .Black => 2u8,
+        }
+        if ep_sq.rank() != expected_rank {
+            fail .InvalidFenEnPassant { at: ep_start }
+        }
+        if (pos.occupied() & ep_sq.bit()) != 0u64 {
+            fail .InvalidFenEnPassant { at: ep_start }
+        }
+        let cap_raw: u8 = match pos.turn {
+            .White => ep_sq.raw - 8u8,
+            .Black => ep_sq.raw + 8u8,
+        }
+        let opp_pawns: u64 = pos.pawns & pos.color_bb(pos.turn.flip())
+        if (opp_pawns & sq_unchecked(cap_raw).bit()) == 0u64 {
+            fail .InvalidFenEnPassant { at: ep_start }
+        }
+        pos.ep_square = .Some(ep_sq)
+    }
+
+    // Verify opponent king (side NOT to move) is not in check
+    if pos.king_square(pos.turn.flip()) is .Some(opp_k) {
+        if is_square_attacked(pos, opp_k, pos.turn) {
+            fail .OpponentKingInCheck
+        }
+    }
+
+    pos.zobrist_hash = zobrist_recompute(pos)
+    (pos, i)
+}
+
+/// Parse a complete 6-field FEN byte slice into a validated `Position` with zero heap allocations.
+///
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn parse_fen_bytes(bytes: [u8]) -> Position fails { ChessError } {
+    let n: u64 = bytes.len()
+    let (pos, idx): (Position, u64) = parse_fen_4_fields(bytes)?
+    let i: u64 = idx
+
+    // Space before Field 5 (halfmove clock)
+    if i >= n || bytes[i] != 32u8 {
+        fail .InvalidFenFieldCount { found: 4u64 }
+    }
+    i += 1u64
+    let hm_start: u64 = i
+    while i < n && bytes[i] != 32u8 {
+        i += 1u64
+    }
+    let hm: u32 = match parse_u32_slice(bytes, hm_start, i, 65535u64) {
+        .Some(v) => v,
+        .None => fail .InvalidFenClock { at: hm_start },
+    }
+    pos.halfmove_clock = hm
+
+    // Space before Field 6 (fullmove number)
+    if i >= n || bytes[i] != 32u8 {
+        fail .InvalidFenFieldCount { found: 5u64 }
+    }
+    i += 1u64
+    let fm_start: u64 = i
+    while i < n && bytes[i] != 32u8 {
+        i += 1u64
+    }
+    let fm: u32 = match parse_u32_slice(bytes, fm_start, i, 1000000u64) {
+        .Some(v) if v >= 1u32 => v,
+        _ => fail .InvalidFenFullmove { at: fm_start },
+    }
+    pos.fullmove_number = fm
+
+    // Reject trailing extra fields
+    if i != n {
+        fail .InvalidFenFieldCount { found: 7u64 }
+    }
+    pos
+}
+
+/// Parse a complete 6-field FEN string into a validated `Position`.
+pub fn parse_fen(s: str) -> Position fails { ChessError } {
+    let b: [u8] = s
+    parse_fen_bytes(b)?
+}
+
+/// Write the 4 core FEN fields (piece placement, side, castling, en passant) into `out`.
+priv fn write_fen_4_fields(pos: Position, mut out: std.bytes.Bytes) {
+    let r: u8 = 7u8
+    loop {
+        let empty_run: u8 = 0u8
+        for f in 0u8..8u8 {
+            let sq: Square = sq_unchecked((r << 3u8) | f)
+            match pos.piece_at(sq) {
+                .Some(p) => {
+                    if empty_run > 0u8 {
+                        out.push_byte(48u8 + empty_run)
+                        empty_run = 0u8
+                    }
+                    out.push_byte(p.to_fen_byte())
+                },
+                .None => {
+                    empty_run += 1u8
+                },
+            }
+        }
+        if empty_run > 0u8 {
+            out.push_byte(48u8 + empty_run)
+        }
+        if r == 0u8 {
+            break
+        }
+        out.push_byte(47u8)
+        r -= 1u8
+    }
+
+    out.push_byte(32u8)
+    out.push_byte(pos.turn.to_fen_byte())
+    out.push_byte(32u8)
+    if pos.castling.is_empty() {
+        out.push_byte(45u8)
+    } else {
+        if pos.castling.has_wk() { out.push_byte(75u8) }
+        if pos.castling.has_wq() { out.push_byte(81u8) }
+        if pos.castling.has_bk() { out.push_byte(107u8) }
+        if pos.castling.has_bq() { out.push_byte(113u8) }
+    }
+    out.push_byte(32u8)
+    match pos.ep_square {
+        .Some(ep) => ep.write_bytes(mut out),
+        .None => out.push_byte(45u8),
+    }
+}
+
+/// Format `pos` as a canonical 6-field FEN string.
+pub fn format_fen(pos: Position) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    write_fen_4_fields(pos, mut out)
+    out.push_byte(32u8)
+    out.push_u64(pos.halfmove_clock.to_u64())
+    out.push_byte(32u8)
+    out.push_u64(pos.fullmove_number.to_u64())
+    out.to_str() ?? STARTPOS_FEN
+}
+
+/// A single Extended Position Description (EPD) operation (`opcode operands...;`).
+@derive(Eq, Show)
+pub struct EpdOp {
+    /// EPD operation mnemonic (e.g. `"bm"`, `"am"`, `"id"`, `"ce"`, `"pv"`, `"hmvc"`, `"fmvn"`, `"c0"`).
+    pub opcode: str,
+    /// Unquoted or string-decoded operands for this operation.
+    pub operands: Vec<str>,
+    /// True iff operands were quoted strings in the EPD record.
+    pub is_string: bool,
+}
+
+/// Parsed Extended Position Description (EPD) record combining the 4-field FEN position
+/// with typed well-known operations (`bm`, `am`, `id`, `ce`, `pv`, `hmvc`, `fmvn`) and
+/// the full ordered list of raw EPD operations.
+@derive(Eq, Show)
+pub struct EpdRecord {
+    /// Parsed chess position (`halfmove_clock` / `fullmove_number` updated if `hmvc`/`fmvn` are present).
+    pub position: Position,
+    /// Best moves (`bm` opcode) parsed as legal moves from `position`.
+    pub best_moves: Vec<Move>,
+    /// Avoid moves (`am` opcode) parsed as legal moves from `position`.
+    pub avoid_moves: Vec<Move>,
+    /// Position identifier (`id` opcode).
+    pub id: Option<str>,
+    /// Centipawn evaluation (`ce` opcode, from side-to-move's perspective).
+    pub centipawn_eval: Option<i64>,
+    /// Predicted principal variation (`pv` opcode), validated sequentially from `position`.
+    pub pv: Vec<Move>,
+    /// Explicit halfmove clock (`hmvc` opcode), if present.
+    pub halfmove_clock: Option<u32>,
+    /// Explicit fullmove number (`fmvn` opcode), if present.
+    pub fullmove_number: Option<u32>,
+    /// All EPD operations in source order.
+    pub operations: Vec<EpdOp>,
+}
+
+/// Parse a signed integer with optional leading `+` or `-` (for EPD `ce` centipawn eval).
+priv fn parse_signed_i64(s: str, at: u64) -> i64 fails { ChessError } {
+    let b: [u8] = s
+    if b.len() == 0u64 { fail .InvalidEpdOperation { at } }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if b[0u64] == 45u8 {
+        neg = true
+        start = 1u64
+    } else if b[0u64] == 43u8 {
+        start = 1u64
+    }
+    if start >= b.len() { fail .InvalidEpdOperation { at } }
+    let acc: i64 = 0i64
+    for i in start..b.len() {
+        let ch: u8 = b[i]
+        if !is_digit(ch) { fail .InvalidEpdOperation { at } }
+        if acc > 900_000_000_000_000_000i64 { fail .InvalidEpdOperation { at } }
+        acc = acc * 10i64 + (ch - 48u8).to_i64()
+    }
+    if neg { -acc } else { acc }
+}
+
+/// Parse an Extended Position Description (EPD) line (4 FEN fields + optional `;`-terminated operations).
+pub fn parse_epd(line: str) -> EpdRecord fails { ChessError } {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len()
+    // Trim trailing \r / \n / spaces
+    while n > 0u64 && (bytes[n - 1u64] == 10u8 || bytes[n - 1u64] == 13u8 || is_hspace(bytes[n - 1u64])) {
+        n -= 1u64
+    }
+    if n == 0u64 { fail .Empty }
+    let trimmed: [u8] = bytes[0u64..n]
+
+    let (pos, idx): (Position, u64) = parse_fen_4_fields(trimmed)?
+    let i: u64 = idx
+
+    let best_moves: Vec<Move> = Vec.new<Move>()
+    let avoid_moves: Vec<Move> = Vec.new<Move>()
+    let id: Option<str> = .None
+    let centipawn_eval: Option<i64> = .None
+    let pv: Vec<Move> = Vec.new<Move>()
+    let hmvc: Option<u32> = .None
+    let fmvn: Option<u32> = .None
+    let operations: Vec<EpdOp> = Vec.new<EpdOp>()
+
+    while i < n {
+        while i < n && is_hspace(trimmed[i]) {
+            i += 1u64
+        }
+        if i >= n { break }
+
+        // Read opcode identifier (ASCII letters/digits/underscore)
+        let op_start: u64 = i
+        while i < n && !is_hspace(trimmed[i]) && trimmed[i] != 59u8 {
+            i += 1u64
+        }
+        if i == op_start {
+            fail .InvalidEpdOperation { at: op_start }
+        }
+        let opcode: str = try {
+            std.text.from_utf8_slice(trimmed[op_start..i])?
+        } catch {
+            _ => fail .InvalidUtf8 { at: op_start },
+        }
+
+        let operands: Vec<str> = Vec.new<str>()
+        let is_string: bool = false
+
+        // Read operands until ';'
+        let found_semi: bool = false
+        while i < n {
+            while i < n && is_hspace(trimmed[i]) {
+                i += 1u64
+            }
+            if i >= n { break }
+            if trimmed[i] == 59u8 {
+                found_semi = true
+                i += 1u64
+                break
+            }
+            if trimmed[i] == 34u8 {
+                is_string = true
+                i += 1u64
+                let str_start: u64 = i
+                let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let closed: bool = false
+                while i < n {
+                    let b: u8 = trimmed[i]
+                    if b == 92u8 && i + 1u64 < n {
+                        buf.push_byte(trimmed[i + 1u64])
+                        i += 2u64
+                    } else if b == 34u8 {
+                        closed = true
+                        i += 1u64
+                        break
+                    } else {
+                        buf.push_byte(b)
+                        i += 1u64
+                    }
+                }
+                if !closed {
+                    fail .InvalidEpdOperation { at: str_start }
+                }
+                let val: str = try {
+                    buf.to_str()?
+                } catch {
+                    _ => fail .InvalidUtf8 { at: str_start },
+                }
+                operands.push(move val)
+            } else {
+                let tok_start: u64 = i
+                while i < n && !is_hspace(trimmed[i]) && trimmed[i] != 59u8 {
+                    i += 1u64
+                }
+                let tok: str = try {
+                    std.text.from_utf8_slice(trimmed[tok_start..i])?
+                } catch {
+                    _ => fail .InvalidUtf8 { at: tok_start },
+                }
+                operands.push(move tok)
+            }
+        }
+        if !found_semi {
+            fail .InvalidEpdOperation { at: op_start }
+        }
+
+        // Interpret well-known EPD opcodes
+        if opcode == "bm" {
+            if operands.len() == 0u64 { fail .InvalidEpdOperation { at: op_start } }
+            for oi in 0u64..operands.len() {
+                if operands.get_view(oi) is .Some(san_tok) {
+                    best_moves.push(parse_san(pos, san_tok)?)
+                }
+            }
+        } else if opcode == "am" {
+            if operands.len() == 0u64 { fail .InvalidEpdOperation { at: op_start } }
+            for oi in 0u64..operands.len() {
+                if operands.get_view(oi) is .Some(san_tok) {
+                    avoid_moves.push(parse_san(pos, san_tok)?)
+                }
+            }
+        } else if opcode == "id" {
+            if operands.get_view(0u64) is .Some(id_s) {
+                id = .Some(id_s.to_owned())
+            } else {
+                fail .InvalidEpdOperation { at: op_start }
+            }
+        } else if opcode == "ce" {
+            if operands.get_view(0u64) is .Some(ce_s) {
+                centipawn_eval = .Some(parse_signed_i64(ce_s, op_start)?)
+            } else {
+                fail .InvalidEpdOperation { at: op_start }
+            }
+        } else if opcode == "pv" {
+            if operands.len() == 0u64 { fail .InvalidEpdOperation { at: op_start } }
+            let cur: Position = pos
+            for oi in 0u64..operands.len() {
+                if operands.get_view(oi) is .Some(san_tok) {
+                    let mv: Move = parse_san(cur, san_tok)?
+                    pv.push(mv)
+                    cur = play_move(cur, mv)
+                }
+            }
+        } else if opcode == "hmvc" {
+            if operands.get_view(0u64) is .Some(hm_s) {
+                let hb: [u8] = hm_s
+                match parse_u32_slice(hb, 0u64, hb.len(), 65535u64) {
+                    .Some(v) => {
+                        hmvc = .Some(v)
+                        pos.halfmove_clock = v
+                    },
+                    .None => fail .InvalidFenClock { at: op_start },
+                }
+            } else {
+                fail .InvalidEpdOperation { at: op_start }
+            }
+        } else if opcode == "fmvn" {
+            if operands.get_view(0u64) is .Some(fm_s) {
+                let fb: [u8] = fm_s
+                match parse_u32_slice(fb, 0u64, fb.len(), 1000000u64) {
+                    .Some(v) if v >= 1u32 => {
+                        fmvn = .Some(v)
+                        pos.fullmove_number = v
+                    },
+                    _ => fail .InvalidFenFullmove { at: op_start },
+                }
+            } else {
+                fail .InvalidEpdOperation { at: op_start }
+            }
+        }
+
+        operations.push(EpdOp { opcode, operands, is_string })
+    }
+
+    EpdRecord {
+        position: pos,
+        best_moves,
+        avoid_moves,
+        id,
+        centipawn_eval,
+        pv,
+        halfmove_clock: hmvc,
+        fullmove_number: fmvn,
+        operations,
+    }
+}
+
+/// Format an `EpdRecord` back into a canonical EPD line.
+pub fn format_epd(rec: EpdRecord) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    write_fen_4_fields(rec.position, mut out)
+    for i in 0u64..rec.operations.len() {
+        if rec.operations.get_view(i) is .Some(op) {
+            out.push_byte(32u8)
+            out.push_str(op.opcode)
+            for j in 0u64..op.operands.len() {
+                if op.operands.get_view(j) is .Some(val) {
+                    out.push_byte(32u8)
+                    if op.is_string {
+                        out.push_byte(34u8)
+                        let vb: [u8] = val
+                        for k in 0u64..vb.len() {
+                            if vb[k] == 34u8 || vb[k] == 92u8 {
+                                out.push_byte(92u8)
+                            }
+                            out.push_byte(vb[k])
+                        }
+                        out.push_byte(34u8)
+                    } else {
+                        out.push_str(val)
+                    }
+                }
+            }
+            out.push_byte(59u8)
+        }
+    }
+    out.to_str() ?? ""
+}

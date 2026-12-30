@@ -1,0 +1,98 @@
+/// Error types for the `chess_pgn_fen` bitboard chess rules engine, FEN/EPD, SAN, PGN, and UCI parsers.
+namespace chess_pgn_fen
+
+/// Errors returned while parsing or validating chess squares, FEN/EPD positions, SAN moves,
+/// PGN game archives, or UCI protocol messages.
+@derive(Copy, Eq, Show)
+pub enum ChessError {
+    /// Input string or byte slice is empty.
+    Empty,
+    /// Invalid algebraic square coordinate or out-of-range square index (`0..=63`) at byte offset `at`.
+    InvalidSquare { pub at: u64 },
+    /// FEN piece-placement field does not contain exactly 8 `/`-separated ranks.
+    InvalidFenRankCount { pub found: u64 },
+    /// A FEN rank does not sum to exactly 8 files (`rank` is `1..=8`, `found` is the file sum).
+    InvalidFenFileCount { pub rank: u8, pub found: u8 },
+    /// Unrecognized piece or digit byte in FEN piece-placement field at byte offset `at`.
+    InvalidFenPiece { pub byte: u8, pub at: u64 },
+    /// FEN does not contain the required number of space-separated fields (6 for FEN, 4+ for EPD).
+    InvalidFenFieldCount { pub found: u64 },
+    /// Invalid FEN active-color field (expected `"w"` or `"b"`) at byte offset `at`.
+    InvalidFenSideToMove { pub at: u64 },
+    /// Invalid or inconsistent FEN castling availability field at byte offset `at`.
+    InvalidFenCastling { pub at: u64 },
+    /// Invalid FEN en passant target square (must be `"-"` or empty rank 3 for black / rank 6 for white) at byte offset `at`.
+    InvalidFenEnPassant { pub at: u64 },
+    /// Invalid FEN halfmove clock integer at byte offset `at`.
+    InvalidFenClock { pub at: u64 },
+    /// Invalid FEN fullmove number integer (must be `>= 1`) at byte offset `at`.
+    InvalidFenFullmove { pub at: u64 },
+    /// Position does not contain exactly one white king and one black king.
+    InvalidKingCount { pub white: u64, pub black: u64 },
+    /// A pawn sits illegally on rank 1 or rank 8 (`square` is `0..=63`).
+    PawnOnBackRank { pub square: u8 },
+    /// The side not to move already has its king in check (unreachable/illegal position).
+    OpponentKingInCheck,
+    /// Malformed EPD operation syntax or operand at byte offset `at`.
+    InvalidEpdOperation { pub at: u64 },
+    /// Malformed Standard Algebraic Notation (SAN) move token at byte offset `at`.
+    InvalidSan { pub at: u64 },
+    /// Move is not legal in the current position.
+    IllegalMove,
+    /// SAN move matches more than one legal move in the current position.
+    AmbiguousMove,
+    /// Malformed UCI coordinate move (expected 4 or 5 bytes like `"e2e4"` or `"e7e8q"`) at byte offset `at`.
+    InvalidUciMove { pub at: u64 },
+    /// Malformed or unrecognized GUI-to-engine UCI command at byte offset `at`.
+    InvalidUciCommand { pub at: u64 },
+    /// Malformed or unrecognized engine-to-GUI UCI response at byte offset `at`.
+    InvalidUciResponse { pub at: u64 },
+    /// Malformed PGN token or grammar construct at byte offset `at`.
+    InvalidPgnSyntax { pub at: u64 },
+    /// Malformed PGN tag pair `[Name "Value"]` at byte offset `at`.
+    InvalidPgnTag { pub at: u64 },
+    /// Malformed PGN Numeric Annotation Glyph (`$0..$255`) at byte offset `at`.
+    InvalidPgnNag { pub at: u64 },
+    /// Recursive Annotation Variation (RAV) nesting exceeded `max_depth`.
+    MaxVariationDepthExceeded { pub max_depth: u64 },
+    /// Unclosed `{ ... }` comment in PGN movetext starting at byte offset `at`.
+    UnclosedComment { pub at: u64 },
+    /// Unclosed `( ... )` variation in PGN movetext starting at byte offset `at`.
+    UnclosedVariation { pub at: u64 },
+    /// Input bytes are not valid UTF-8 at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+}
+
+/// Format a `ChessError` into a human-readable diagnostic message.
+pub fn ChessError.format(e: ChessError) -> str {
+    match e {
+        .Empty => "input is empty",
+        .InvalidSquare { at } => "invalid square coordinate at byte offset ${at}",
+        .InvalidFenRankCount { found } => "invalid FEN rank count: expected 8 ranks, found ${found}",
+        .InvalidFenFileCount { rank, found } => "invalid FEN rank ${rank}: expected 8 files, found ${found}",
+        .InvalidFenPiece { byte, at } => "invalid FEN piece byte ${byte} at byte offset ${at}",
+        .InvalidFenFieldCount { found } => "invalid FEN field count: found ${found}",
+        .InvalidFenSideToMove { at } => "invalid FEN side to move (expected 'w' or 'b') at byte offset ${at}",
+        .InvalidFenCastling { at } => "invalid or inconsistent FEN castling rights at byte offset ${at}",
+        .InvalidFenEnPassant { at } => "invalid FEN en passant target square at byte offset ${at}",
+        .InvalidFenClock { at } => "invalid FEN halfmove clock at byte offset ${at}",
+        .InvalidFenFullmove { at } => "invalid FEN fullmove number (expected >= 1) at byte offset ${at}",
+        .InvalidKingCount { white, black } => "invalid king count: white=${white}, black=${black} (expected 1 each)",
+        .PawnOnBackRank { square } => "illegal pawn on back rank at square index ${square}",
+        .OpponentKingInCheck => "opponent king is already in check (illegal position)",
+        .InvalidEpdOperation { at } => "invalid EPD operation at byte offset ${at}",
+        .InvalidSan { at } => "invalid SAN move syntax at byte offset ${at}",
+        .IllegalMove => "move is illegal in the current position",
+        .AmbiguousMove => "SAN move is ambiguous in the current position",
+        .InvalidUciMove { at } => "invalid UCI move notation at byte offset ${at}",
+        .InvalidUciCommand { at } => "invalid UCI command at byte offset ${at}",
+        .InvalidUciResponse { at } => "invalid UCI response at byte offset ${at}",
+        .InvalidPgnSyntax { at } => "invalid PGN syntax at byte offset ${at}",
+        .InvalidPgnTag { at } => "invalid PGN tag pair at byte offset ${at}",
+        .InvalidPgnNag { at } => "invalid PGN NAG (expected $0..$255) at byte offset ${at}",
+        .MaxVariationDepthExceeded { max_depth } => "PGN variation nesting exceeded maximum depth ${max_depth}",
+        .UnclosedComment { at } => "unclosed PGN brace comment starting at byte offset ${at}",
+        .UnclosedVariation { at } => "unclosed PGN variation starting at byte offset ${at}",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+    }
+}

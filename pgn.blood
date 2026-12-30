@@ -1,0 +1,1147 @@
+/// Portable Game Notation (PGN) parser, canonical 80-column writer, full game & RAV
+/// validator/replayer with FIDE Article 9.2 threefold/fivefold repetition detection,
+/// and RFC 8259 JSON export via `std.json.Writer`.
+namespace chess_pgn_fen
+
+/// Maximum allowed nesting depth for PGN Recursive Annotation Variations (`(...)`).
+pub const MAX_VARIATION_DEPTH: u64 = 32u64
+
+/// Canonical PGN Export Format line wrap width (80 columns).
+pub const PGN_WRAP_COLUMNS: u64 = 80u64
+
+/// PGN game termination result (`1-0`, `0-1`, `1/2-1/2`, `*`).
+@derive(Copy, Eq, Show)
+pub enum PgnResult {
+    /// White won (`"1-0"`).
+    WhiteWin,
+    /// Black won (`"0-1"`).
+    BlackWin,
+    /// Drawn game (`"1/2-1/2"`).
+    Draw,
+    /// Ongoing, adjourned, or unknown outcome (`"*"`).
+    Ongoing,
+}
+
+/// Format a `PgnResult` into its canonical PGN marker string.
+pub fn PgnResult.to_str(r: PgnResult) -> str {
+    match r {
+        .WhiteWin => "1-0",
+        .BlackWin => "0-1",
+        .Draw => "1/2-1/2",
+        .Ongoing => "*",
+    }
+}
+
+/// Parse a PGN termination marker (`"1-0"`, `"0-1"`, `"1/2-1/2"`, `"*"`).
+pub fn PgnResult.from_str(s: str) -> Option<PgnResult> {
+    if s == "1-0" {
+        .Some(.WhiteWin)
+    } else if s == "0-1" {
+        .Some(.BlackWin)
+    } else if s == "1/2-1/2" {
+        .Some(.Draw)
+    } else if s == "*" {
+        .Some(.Ongoing)
+    } else {
+        .None
+    }
+}
+
+/// A single PGN header tag pair (`[Name "Value"]`).
+@derive(Eq, Show)
+pub struct PgnTag {
+    /// Tag name (e.g. `"Event"`, `"Site"`, `"Date"`, `"Round"`, `"White"`, `"Black"`, `"Result"`, `"FEN"`).
+    pub name: str,
+    /// Unescaped tag string value.
+    pub value: str,
+}
+
+/// A Recursive Annotation Variation (`( ... )`) branching off a move in PGN movetext.
+@derive(Eq, Show)
+pub struct PgnVariation {
+    /// Comments appearing before the first move inside this variation.
+    pub leading_comments: Vec<str>,
+    /// Sequence of annotated moves in this variation branch.
+    pub moves: Vec<PgnMoveNode>,
+}
+
+/// A single move node in a PGN move tree, carrying SAN text, NAG glyphs, comments, and sibling RAVs.
+@derive(Eq, Show)
+pub struct PgnMoveNode {
+    /// SAN move text (with check/mate markers preserved, traditional `!`/`?` converted to NAGs).
+    pub san: str,
+    /// Numeric Annotation Glyphs (`$0..$255`; `!`=`1`, `?`=`2`, `!!`=`3`, `??`=`4`, `!?`=`5`, `?!`=`6`).
+    pub nags: Vec<u8>,
+    /// Brace `{...}` and semicolon `;...` comments attached after this move.
+    pub comments: Vec<str>,
+    /// Recursive Annotation Variations (`(...)`) offering alternatives to this move.
+    pub variations: Vec<PgnVariation>,
+}
+
+/// A parsed PGN chess game (tag roster, leading comments, annotated move tree, and result).
+@derive(Eq, Show)
+pub struct PgnGame {
+    /// Ordered PGN tag pairs (Seven Tag Roster + optional supplemental tags such as `FEN`, `ECO`, `PlyCount`).
+    pub tags: Vec<PgnTag>,
+    /// Comments appearing before the first move of the main line.
+    pub leading_comments: Vec<str>,
+    /// Main-line move nodes (each may contain NAGs, comments, and nested RAVs).
+    pub moves: Vec<PgnMoveNode>,
+    /// Game termination marker.
+    pub result: PgnResult,
+}
+
+/// Look up the first tag value matching `name`, or `.None` if absent.
+pub fn PgnGame.get_tag(game: PgnGame, name: str) -> Option<str> {
+    for i in 0u64..game.tags.len() {
+        if game.tags.get_view(i) is .Some(t) {
+            if t.name == name {
+                return .Some(t.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Seven Tag Roster helper: `"Event"` tag.
+pub fn PgnGame.event(game: PgnGame) -> Option<str> { game.get_tag("Event") }
+/// Seven Tag Roster helper: `"Site"` tag.
+pub fn PgnGame.site(game: PgnGame) -> Option<str> { game.get_tag("Site") }
+/// Seven Tag Roster helper: `"Date"` tag.
+pub fn PgnGame.date(game: PgnGame) -> Option<str> { game.get_tag("Date") }
+/// Seven Tag Roster helper: `"Round"` tag.
+pub fn PgnGame.round(game: PgnGame) -> Option<str> { game.get_tag("Round") }
+/// Seven Tag Roster helper: `"White"` tag.
+pub fn PgnGame.white(game: PgnGame) -> Option<str> { game.get_tag("White") }
+/// Seven Tag Roster helper: `"Black"` tag.
+pub fn PgnGame.black(game: PgnGame) -> Option<str> { game.get_tag("Black") }
+/// Supplemental tag helper: `"FEN"` custom starting position tag.
+pub fn PgnGame.fen_tag(game: PgnGame) -> Option<str> { game.get_tag("FEN") }
+
+/// True iff `game` defines all seven mandatory PGN Seven Tag Roster tags
+/// (`Event`, `Site`, `Date`, `Round`, `White`, `Black`, `Result`).
+pub fn PgnGame.has_seven_tag_roster(game: PgnGame) -> bool {
+    game.get_tag("Event").is_some()
+        && game.get_tag("Site").is_some()
+        && game.get_tag("Date").is_some()
+        && game.get_tag("Round").is_some()
+        && game.get_tag("White").is_some()
+        && game.get_tag("Black").is_some()
+        && game.get_tag("Result").is_some()
+}
+
+/// True iff `b` is PGN whitespace (`SP`, `\t`, `\r`, `\n`, `\x0B`, `\x0C`).
+@inline
+priv fn is_pgn_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// True iff `b` is allowed in a PGN tag symbol (`A-Z`, `a-z`, `0-9`, `_`).
+@inline
+priv fn is_pgn_tag_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+/// True iff `b` terminates a PGN movetext symbol token.
+@inline
+priv fn is_pgn_delim(b: u8) -> bool {
+    is_pgn_ws(b)
+        || b == 123u8 // '{'
+        || b == 125u8 // '}'
+        || b == 59u8  // ';'
+        || b == 40u8  // '('
+        || b == 41u8  // ')'
+        || b == 91u8  // '['
+        || b == 93u8  // ']'
+        || b == 36u8  // '$'
+        || b == 42u8  // '*'
+}
+
+/// Skip whitespace and PGN `%` escape-to-EOL lines starting at column 0 (`i == base_start` or after newline).
+priv fn pgn_skip_ws(bytes: [u8], pos: u64, base_start: u64) -> u64 {
+    let n: u64 = bytes.len()
+    let i: u64 = pos
+    while i < n {
+        if is_pgn_ws(bytes[i]) {
+            i += 1u64
+        } else if bytes[i] == 37u8 && (i == base_start || bytes[i - 1u64] == 10u8 || bytes[i - 1u64] == 13u8) {
+            // '%' escape line runs to end of line
+            while i < n && bytes[i] != 10u8 {
+                i += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Parse one PGN tag pair `[TagName "TagValue"]` starting at `bytes[start] == '['`.
+priv fn pgn_parse_tag(bytes: [u8], start: u64, base_start: u64) -> (PgnTag, u64) fails { ChessError } {
+    let n: u64 = bytes.len()
+    let i: u64 = pgn_skip_ws(bytes, start + 1u64, base_start)
+    let name_start: u64 = i
+    while i < n && is_pgn_tag_char(bytes[i]) {
+        i += 1u64
+    }
+    if i == name_start {
+        fail .InvalidPgnTag { at: start }
+    }
+    let name: str = try {
+        std.text.from_utf8_slice(bytes[name_start..i])?
+    } catch {
+        _ => fail .InvalidUtf8 { at: name_start },
+    }
+
+    i = pgn_skip_ws(bytes, i, base_start)
+    if i >= n || bytes[i] != 34u8 {
+        fail .InvalidPgnTag { at: i }
+    }
+    i += 1u64
+
+    let val_start: u64 = i
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let closed: bool = false
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 92u8 {
+            if i + 1u64 >= n { fail .InvalidPgnTag { at: i } }
+            let esc: u8 = bytes[i + 1u64]
+            if esc == 34u8 || esc == 92u8 {
+                buf.push_byte(esc)
+                i += 2u64
+            } else {
+                fail .InvalidPgnTag { at: i }
+            }
+        } else if b == 34u8 {
+            closed = true
+            i += 1u64
+            break
+        } else if b == 10u8 || b == 13u8 {
+            fail .InvalidPgnTag { at: i }
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    if !closed {
+        fail .InvalidPgnTag { at: val_start }
+    }
+    let value: str = try {
+        buf.to_str()?
+    } catch {
+        _ => fail .InvalidUtf8 { at: val_start },
+    }
+
+    i = pgn_skip_ws(bytes, i, base_start)
+    if i >= n || bytes[i] != 93u8 {
+        fail .InvalidPgnTag { at: i }
+    }
+    (PgnTag { name, value }, i + 1u64)
+}
+
+/// Parse a `{ ... }` brace comment starting at `bytes[start] == '{'`.
+priv fn pgn_parse_brace_comment(bytes: [u8], start: u64) -> (str, u64) fails { ChessError } {
+    let n: u64 = bytes.len()
+    let i: u64 = start + 1u64
+    let body_start: u64 = i
+    while i < n && bytes[i] != 125u8 {
+        i += 1u64
+    }
+    if i >= n {
+        fail .UnclosedComment { at: start }
+    }
+    // Trim leading/trailing spaces inside `{ ... }` while preserving internal content
+    let cs: u64 = body_start
+    let ce: u64 = i
+    while cs < ce && is_pgn_ws(bytes[cs]) { cs += 1u64 }
+    while ce > cs && is_pgn_ws(bytes[ce - 1u64]) { ce -= 1u64 }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes[cs..ce])?
+    } catch {
+        _ => fail .InvalidUtf8 { at: body_start },
+    }
+    (text, i + 1u64)
+}
+
+/// Parse a `; ...` rest-of-line comment starting at `bytes[start] == ';'`.
+priv fn pgn_parse_semi_comment(bytes: [u8], start: u64) -> (str, u64) fails { ChessError } {
+    let n: u64 = bytes.len()
+    let i: u64 = start + 1u64
+    let body_start: u64 = i
+    while i < n && bytes[i] != 10u8 && bytes[i] != 13u8 {
+        i += 1u64
+    }
+    let cs: u64 = body_start
+    let ce: u64 = i
+    while cs < ce && is_hspace(bytes[cs]) { cs += 1u64 }
+    while ce > cs && is_hspace(bytes[ce - 1u64]) { ce -= 1u64 }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes[cs..ce])?
+    } catch {
+        _ => fail .InvalidUtf8 { at: body_start },
+    }
+    (text, i)
+}
+
+/// Map traditional annotation suffix (`!`, `?`, `!!`, `??`, `!?`, `?!`) to PGN NAG code (`1..=6`).
+priv fn traditional_glyph_to_nag(bytes: [u8], start: u64, end: u64) -> Option<u8> {
+    let len: u64 = end - start
+    if len == 1u64 {
+        if bytes[start] == 33u8 { return .Some(1u8) }
+        if bytes[start] == 63u8 { return .Some(2u8) }
+    } else if len == 2u64 {
+        let a: u8 = bytes[start]
+        let b: u8 = bytes[start + 1u64]
+        if a == 33u8 && b == 33u8 { return .Some(3u8) }
+        if a == 63u8 && b == 63u8 { return .Some(4u8) }
+        if a == 33u8 && b == 63u8 { return .Some(5u8) }
+        if a == 63u8 && b == 33u8 { return .Some(6u8) }
+    }
+    .None
+}
+
+/// True iff `bytes[start..end]` equals ASCII string literal `lit`.
+@inline
+priv fn slice_eq_lit(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let len: u64 = end - start
+    if len != lb.len() { return false }
+    for j in 0u64..len {
+        if bytes[start + j] != lb[j] { return false }
+    }
+    true
+}
+
+/// Recursively parse a PGN movetext sequence (either top-level `depth == 0` or a RAV `depth > 0`).
+///
+/// Returns `(leading_comments, moves, optional_result, next_byte_index)`.
+priv fn pgn_parse_movetext(
+    bytes: [u8],
+    start: u64,
+    depth: u64,
+    base_start: u64,
+) -> (Vec<str>, Vec<PgnMoveNode>, Option<PgnResult>, u64) fails { ChessError } {
+    if depth > MAX_VARIATION_DEPTH {
+        fail .MaxVariationDepthExceeded { max_depth: MAX_VARIATION_DEPTH }
+    }
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    let leading_comments: Vec<str> = Vec.new<str>()
+    let moves: Vec<PgnMoveNode> = Vec.new<PgnMoveNode>()
+    let result_opt: Option<PgnResult> = .None
+
+    while i < n {
+        i = pgn_skip_ws(bytes, i, base_start)
+        if i >= n { break }
+        let b: u8 = bytes[i]
+
+        // Start of next game's tag section at top level
+        if b == 91u8 && depth == 0u64 {
+            break
+        }
+
+        // Brace comment `{ ... }`
+        if b == 123u8 {
+            let (cmt, next_i): (str, u64) = pgn_parse_brace_comment(bytes, i)?
+            if moves.len() == 0u64 {
+                leading_comments.push(move cmt)
+            } else {
+                let last_idx: u64 = moves.len() - 1u64
+                moves[last_idx].comments.push(move cmt)
+            }
+            i = next_i
+            continue
+        }
+
+        // Semicolon comment `; ...`
+        if b == 59u8 {
+            let (cmt, next_i): (str, u64) = pgn_parse_semi_comment(bytes, i)?
+            if moves.len() == 0u64 {
+                leading_comments.push(move cmt)
+            } else {
+                let last_idx: u64 = moves.len() - 1u64
+                moves[last_idx].comments.push(move cmt)
+            }
+            i = next_i
+            continue
+        }
+
+        // Recursive Annotation Variation `(`
+        if b == 40u8 {
+            if moves.len() == 0u64 {
+                fail .InvalidPgnSyntax { at: i }
+            }
+            let open_at: u64 = i
+            let (var_leading, var_moves, var_res, after_var): (Vec<str>, Vec<PgnMoveNode>, Option<PgnResult>, u64) =
+                pgn_parse_movetext(bytes, i + 1u64, depth + 1u64, base_start)?
+            if var_res.is_some() {
+                fail .InvalidPgnSyntax { at: open_at }
+            }
+            if after_var >= n || bytes[after_var] != 41u8 {
+                fail .UnclosedVariation { at: open_at }
+            }
+            let last_idx: u64 = moves.len() - 1u64
+            moves[last_idx].variations.push(PgnVariation {
+                leading_comments: var_leading,
+                moves: var_moves,
+            })
+            i = after_var + 1u64
+            continue
+        }
+
+        // End of variation `)`
+        if b == 41u8 {
+            if depth == 0u64 {
+                fail .InvalidPgnSyntax { at: i }
+            }
+            return (leading_comments, moves, .None, i)
+        }
+
+        // Game termination `*`
+        if b == 42u8 {
+            if depth > 0u64 {
+                fail .InvalidPgnSyntax { at: i }
+            }
+            result_opt = .Some(.Ongoing)
+            i += 1u64
+            break
+        }
+
+        // Numeric Annotation Glyph `$0..$255`
+        if b == 36u8 {
+            let nag_at: u64 = i
+            i += 1u64
+            let d_start: u64 = i
+            let acc: u64 = 0u64
+            while i < n && is_digit(bytes[i]) {
+                acc = acc * 10u64 + (bytes[i] - 48u8).to_u64()
+                if acc > 255u64 {
+                    fail .InvalidPgnNag { at: nag_at }
+                }
+                i += 1u64
+            }
+            if i == d_start {
+                fail .InvalidPgnNag { at: nag_at }
+            }
+            if moves.len() == 0u64 {
+                fail .InvalidPgnSyntax { at: nag_at }
+            }
+            let last_idx: u64 = moves.len() - 1u64
+            moves[last_idx].nags.push(acc.to_u8())
+            continue
+        }
+
+        // Standalone period(s) (`...` or `.`)
+        if b == 46u8 {
+            while i < n && bytes[i] == 46u8 {
+                i += 1u64
+            }
+            continue
+        }
+
+        // Standalone traditional annotation glyph (`!`, `?`, `!!`, `??`, `!?`, `?!`)
+        if b == 33u8 || b == 63u8 {
+            let g_start: u64 = i
+            while i < n && (bytes[i] == 33u8 || bytes[i] == 63u8) {
+                i += 1u64
+            }
+            if moves.len() == 0u64 {
+                fail .InvalidPgnSyntax { at: g_start }
+            }
+            match traditional_glyph_to_nag(bytes, g_start, i) {
+                .Some(nag) => {
+                    let last_idx: u64 = moves.len() - 1u64
+                    moves[last_idx].nags.push(nag)
+                },
+                .None => fail .InvalidPgnNag { at: g_start },
+            }
+            continue
+        }
+
+        // Digits: could be termination (`1-0`, `0-1`, `1/2-1/2`), lenient castling (`0-0`, `0-0-0`),
+        // or a move number (`1.`, `12...`, `1.e4` with no space after `.`)
+        if is_digit(b) {
+            let tok_start: u64 = i
+            let scan: u64 = i
+            while scan < n && !is_pgn_delim(bytes[scan]) {
+                scan += 1u64
+            }
+            if slice_eq_lit(bytes, tok_start, scan, "1-0") {
+                if depth > 0u64 { fail .InvalidPgnSyntax { at: tok_start } }
+                result_opt = .Some(.WhiteWin)
+                i = scan
+                break
+            }
+            if slice_eq_lit(bytes, tok_start, scan, "0-1") {
+                if depth > 0u64 { fail .InvalidPgnSyntax { at: tok_start } }
+                result_opt = .Some(.BlackWin)
+                i = scan
+                break
+            }
+            if slice_eq_lit(bytes, tok_start, scan, "1/2-1/2") {
+                if depth > 0u64 { fail .InvalidPgnSyntax { at: tok_start } }
+                result_opt = .Some(.Draw)
+                i = scan
+                break
+            }
+
+            // Check move number: one or more digits followed by '.' or end-of-token
+            let d_end: u64 = tok_start
+            while d_end < scan && is_digit(bytes[d_end]) {
+                d_end += 1u64
+            }
+            if d_end == scan {
+                // Bare move number (e.g. `1 .` or `12`)
+                i = scan
+                continue
+            }
+            if bytes[d_end] == 46u8 {
+                // Move number with dot(s) — stop right after the dots so `1.e4` or `1...c5` works!
+                let dot_end: u64 = d_end
+                while dot_end < scan && bytes[dot_end] == 46u8 {
+                    dot_end += 1u64
+                }
+                i = dot_end
+                continue
+            }
+            // Otherwise fall through to SAN token handling (e.g. `0-0`, `0-0-0`, `0-0+!`)
+        }
+
+        // SAN move token
+        let san_start: u64 = i
+        while i < n && !is_pgn_delim(bytes[i]) {
+            i += 1u64
+        }
+        if i == san_start {
+            fail .InvalidPgnSyntax { at: san_start }
+        }
+        // Strip optional trailing traditional annotation suffix (`!`, `?`, `!!`, `??`, `!?`, `?!`)
+        let san_end: u64 = i
+        while san_end > san_start && (bytes[san_end - 1u64] == 33u8 || bytes[san_end - 1u64] == 63u8) {
+            san_end -= 1u64
+        }
+        if san_end == san_start {
+            fail .InvalidPgnSyntax { at: san_start }
+        }
+        let nags: Vec<u8> = Vec.new<u8>()
+        if san_end < i {
+            match traditional_glyph_to_nag(bytes, san_end, i) {
+                .Some(nag) => nags.push(nag),
+                .None => fail .InvalidPgnNag { at: san_end },
+            }
+        }
+        let san_str: str = try {
+            std.text.from_utf8_slice(bytes[san_start..san_end])?
+        } catch {
+            _ => fail .InvalidUtf8 { at: san_start },
+        }
+        moves.push(PgnMoveNode {
+            san: san_str,
+            nags,
+            comments: Vec.new<str>(),
+            variations: Vec.new<PgnVariation>(),
+        })
+    }
+
+    if depth > 0u64 {
+        fail .UnclosedVariation { at: start }
+    }
+    (leading_comments, moves, result_opt, i)
+}
+
+/// Parse all PGN games contained in a multi-game PGN archive string.
+pub fn parse_pgn_games(src: str) -> Vec<PgnGame> fails { ChessError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let base_start: u64 = 0u64
+    // Skip optional UTF-8 BOM (0xEF 0xBB 0xBF)
+    if n >= 3u64 && bytes[0u64] == 239u8 && bytes[1u64] == 187u8 && bytes[2u64] == 191u8 {
+        base_start = 3u64
+    }
+    let i: u64 = base_start
+
+    let games: Vec<PgnGame> = Vec.new<PgnGame>()
+    while i < n {
+        i = pgn_skip_ws(bytes, i, base_start)
+        if i >= n { break }
+
+        let game_start: u64 = i
+        let tags: Vec<PgnTag> = Vec.new<PgnTag>()
+        while i < n && bytes[i] == 91u8 {
+            let (tag, next_i): (PgnTag, u64) = pgn_parse_tag(bytes, i, base_start)?
+            tags.push(move tag)
+            i = pgn_skip_ws(bytes, next_i, base_start)
+        }
+
+        let (leading_comments, moves, res_opt, after_mt): (Vec<str>, Vec<PgnMoveNode>, Option<PgnResult>, u64) =
+            pgn_parse_movetext(bytes, i, 0u64, base_start)?
+        i = after_mt
+
+        if i == game_start && tags.len() == 0u64 && moves.len() == 0u64 {
+            fail .InvalidPgnSyntax { at: i }
+        }
+
+        let result: PgnResult = match res_opt {
+            .Some(r) => r,
+            .None => {
+                // Fall back to [Result "..."] tag if present, else Ongoing (`*`)
+                let fallback: PgnResult = .Ongoing
+                for ti in 0u64..tags.len() {
+                    if tags.get_view(ti) is .Some(t) {
+                        if t.name == "Result" {
+                            if PgnResult.from_str(t.value) is .Some(tr) {
+                                fallback = tr
+                            }
+                            break
+                        }
+                    }
+                }
+                fallback
+            },
+        }
+
+        games.push(PgnGame { tags, leading_comments, moves, result })
+    }
+
+    if games.len() == 0u64 {
+        fail .Empty
+    }
+    games
+}
+
+/// Parse a single PGN game from `src` (returns the first game in `src`).
+pub fn parse_pgn(src: str) -> PgnGame fails { ChessError } {
+    let games: Vec<PgnGame> = parse_pgn_games(src)?
+    for g in move games {
+        return g
+    }
+    fail .Empty
+}
+
+/// 80-column word-wrapping line writer for canonical PGN Export Format.
+priv struct PgnLineWriter {
+    pub buf: std.bytes.Bytes,
+    pub col: u64,
+}
+
+/// Push a single unbreakable token onto `w`, wrapping with `\n` before exceeding 80 columns.
+priv fn PgnLineWriter.push_token(mut w: PgnLineWriter, tok: str) {
+    let tlen: u64 = tok.len()
+    if w.col == 0u64 {
+        w.buf.push_str(tok)
+        w.col = tlen
+    } else if w.col + 1u64 + tlen <= PGN_WRAP_COLUMNS {
+        w.buf.push_byte(32u8)
+        w.buf.push_str(tok)
+        w.col += 1u64 + tlen
+    } else {
+        w.buf.push_byte(10u8)
+        w.buf.push_str(tok)
+        w.col = tlen
+    }
+}
+
+/// Push a PGN brace comment `{ text }` with graceful 80-column wrapping across words.
+priv fn PgnLineWriter.push_comment(mut w: PgnLineWriter, text: str) {
+    let full: str = "{ ${text} }"
+    if text.is_empty() {
+        w.push_token("{}")
+        return
+    }
+    if full.len() <= PGN_WRAP_COLUMNS && !text.contains("\n") {
+        w.push_token(full)
+        return
+    }
+    w.push_token("{")
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_pgn_ws(bytes[i]) { i += 1u64 }
+        if i >= n { break }
+        let ws: u64 = i
+        while i < n && !is_pgn_ws(bytes[i]) { i += 1u64 }
+        let word: str = std.text.from_utf8_slice(bytes[ws..i]) ?? ""
+        w.push_token(word)
+    }
+    w.push_token("}")
+}
+
+/// Append a single PGN tag pair `[Name "EscapedValue"]\n` to `out`.
+priv fn write_pgn_tag(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(91u8)
+    out.push_str(name)
+    out.push_str(" \"")
+    let vb: [u8] = value
+    for i in 0u64..vb.len() {
+        let b: u8 = vb[i]
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.push_str("\"]\n")
+}
+
+/// Recursively format a PGN move sequence with canonical move numbering, comments, NAGs, and RAVs.
+priv fn format_pgn_moves(
+    mut w: PgnLineWriter,
+    leading_comments: Vec<str>,
+    moves: Vec<PgnMoveNode>,
+    start_fullmove: u32,
+    start_turn: Color,
+) {
+    for ci in 0u64..leading_comments.len() {
+        if leading_comments.get_view(ci) is .Some(cmt) {
+            w.push_comment(cmt)
+        }
+    }
+    let fullmove: u32 = start_fullmove
+    let turn: Color = start_turn
+    let need_black_num: bool = true
+
+    for mi in 0u64..moves.len() {
+        if moves.get_view(mi) is .Some(node) {
+            let move_fm: u32 = fullmove
+            let move_turn: Color = turn
+            match move_turn {
+                .White => {
+                    w.push_token("${move_fm}.")
+                    w.push_token(node.san)
+                    turn = .Black
+                    need_black_num = false
+                },
+                .Black => {
+                    if need_black_num {
+                        w.push_token("${move_fm}...")
+                    }
+                    w.push_token(node.san)
+                    fullmove += 1u32
+                    turn = .White
+                    need_black_num = false
+                },
+            }
+
+            for ni in 0u64..node.nags.len() {
+                let nag: u8 = node.nags[ni]
+                let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+                nb.push_byte(36u8)
+                nb.push_u64(nag.to_u64())
+                w.push_token(nb.to_str() ?? "$0")
+            }
+            for ci in 0u64..node.comments.len() {
+                if node.comments.get_view(ci) is .Some(cmt) {
+                    w.push_comment(cmt)
+                    need_black_num = true
+                }
+            }
+            for vi in 0u64..node.variations.len() {
+                if node.variations.get_view(vi) is .Some(v) {
+                    w.push_token("(")
+                    format_pgn_moves(mut w, v.leading_comments, v.moves, move_fm, move_turn)
+                    w.push_token(")")
+                    need_black_num = true
+                }
+            }
+        }
+    }
+}
+
+/// Format a `PgnGame` in canonical PGN Export Format (Seven Tag Roster order + 80-column wrapped movetext).
+pub fn format_pgn(game: PgnGame) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+
+    // Emit Seven Tag Roster in canonical order first if present
+    let str_names: [str; 7] = ["Event", "Site", "Date", "Round", "White", "Black", "Result"]
+    for si in 0u64..7u64 {
+        let sname: str = str_names[si]
+        if game.get_tag(sname) is .Some(sval) {
+            write_pgn_tag(mut out, sname, sval)
+        }
+    }
+    // Emit any remaining supplemental tags in source order
+    for ti in 0u64..game.tags.len() {
+        if game.tags.get_view(ti) is .Some(t) {
+            let is_str_tag: bool = t.name == "Event" || t.name == "Site" || t.name == "Date"
+                || t.name == "Round" || t.name == "White" || t.name == "Black" || t.name == "Result"
+            if !is_str_tag {
+                write_pgn_tag(mut out, t.name, t.value)
+            }
+        }
+    }
+    if game.tags.len() > 0u64 {
+        out.push_byte(10u8)
+    }
+
+    // Determine starting move number & side from [FEN "..."] if present
+    let start_fm: u32 = 1u32
+    let start_turn: Color = .White
+    if game.fen_tag() is .Some(fen_s) {
+        if (try parse_fen(fen_s)) is .Ok(p) {
+            start_fm = p.fullmove_number
+            start_turn = p.turn
+        }
+    }
+
+    let writer: PgnLineWriter = PgnLineWriter { buf: out, col: 0u64 }
+    format_pgn_moves(mut writer, game.leading_comments, game.moves, start_fm, start_turn)
+    writer.push_token(game.result.to_str())
+    writer.buf.push_byte(10u8)
+    writer.buf.to_str() ?? ""
+}
+
+/// FIDE Article 9.2 exact repetition identity key (hash + board fields to make collisions impossible).
+@derive(Eq)
+priv struct RepEntry {
+    pub key: u64,
+    pub pawns: u64,
+    pub knights: u64,
+    pub bishops: u64,
+    pub rooks: u64,
+    pub queens: u64,
+    pub kings: u64,
+    pub white: u64,
+    pub black: u64,
+    pub turn: Color,
+    pub castling: CastlingRights,
+    pub legal_ep: Option<Square>,
+}
+
+/// Build an exact collision-proof FIDE Article 9.2 repetition snapshot for `pos`.
+priv fn rep_entry_of(pos: Position) -> RepEntry {
+    let legal_ep: Option<Square> = match pos.ep_square {
+        .Some(ep) if has_legal_ep_capture(pos) => .Some(ep),
+        _ => .None,
+    }
+    RepEntry {
+        key: zobrist_repetition_key(pos),
+        pawns: pos.pawns,
+        knights: pos.knights,
+        bishops: pos.bishops,
+        rooks: pos.rooks,
+        queens: pos.queens,
+        kings: pos.kings,
+        white: pos.white,
+        black: pos.black,
+        turn: pos.turn,
+        castling: pos.castling,
+        legal_ep,
+    }
+}
+
+/// Record of a single replayed halfmove (ply) in `GameReplay`.
+@derive(Eq, Show)
+pub struct PlyRecord {
+    /// 1-based halfmove index.
+    pub ply: u64,
+    /// Fullmove number when this move was played.
+    pub move_number: u32,
+    /// Side that played this move.
+    pub color: Color,
+    /// Canonical SAN string of this move.
+    pub san: str,
+    /// UCI coordinate notation of this move (`"e2e4"`, `"e7e8q"`).
+    pub uci: str,
+    /// Resolved legal `Move`.
+    pub mv: Move,
+    /// Canonical FEN string immediately after this move.
+    pub fen_after: str,
+    /// Incremental 64-bit Zobrist hash immediately after this move.
+    pub zobrist_after: u64,
+    /// Number of times the resulting FIDE position has occurred so far in the game (`>= 1`).
+    pub repetition_count: u64,
+    /// True iff this move delivers check.
+    pub is_check: bool,
+    /// True iff this move delivers checkmate.
+    pub is_checkmate: bool,
+}
+
+/// Full verified replay result for the main line of a `PgnGame`.
+@derive(Eq, Show)
+pub struct GameReplay {
+    /// Initial board position (standard startpos or parsed from `[FEN "..."]`).
+    pub initial_position: Position,
+    /// Final board position after all main-line moves.
+    pub final_position: Position,
+    /// Detailed record for every replayed halfmove.
+    pub plies: Vec<PlyRecord>,
+    /// Terminal or ongoing FIDE game status at `final_position`.
+    pub final_status: GameStatus,
+    /// True iff any FIDE position occurred 3 or more times (claimable draw).
+    pub has_threefold_repetition: bool,
+    /// True iff any FIDE position occurred 5 or more times (automatic FIDE Art. 9.6.1 draw).
+    pub has_fivefold_repetition: bool,
+    /// PGN termination marker recorded on the game.
+    pub result: PgnResult,
+}
+
+/// Resolve the initial `Position` for `game` (using `[FEN "..."]` if present, else `Position.startpos()`).
+pub fn game_initial_position(game: PgnGame) -> Position fails { ChessError } {
+    match game.fen_tag() {
+        .Some(fen_s) => parse_fen(fen_s)?,
+        .None => Position.startpos(),
+    }
+}
+
+/// Replay and validate every main-line move of `game`, computing FENs, Zobrist hashes,
+/// terminal status, and exact FIDE Article 9.2 threefold/fivefold repetition detection.
+pub fn replay_game(game: PgnGame) -> GameReplay fails { ChessError } {
+    let initial_position: Position = game_initial_position(game)?
+    let cur: Position = initial_position
+    let history: Vec<RepEntry> = Vec.with_capacity<RepEntry>(game.moves.len() + 1u64)
+    history.push(rep_entry_of(cur))
+
+    let plies: Vec<PlyRecord> = Vec.with_capacity<PlyRecord>(game.moves.len())
+    let has_threefold: bool = false
+    let has_fivefold: bool = false
+
+    for i in 0u64..game.moves.len() {
+        if game.moves.get_view(i) is .Some(node) {
+            let move_number: u32 = cur.fullmove_number
+            let color: Color = cur.turn
+            let mv: Move = parse_san(cur, node.san)?
+            let canonical_san: str = move_to_san(cur, mv)?
+            let uci: str = move_to_uci(mv)
+            let next: Position = play_move(cur, mv)
+
+            let entry: RepEntry = rep_entry_of(next)
+            let rep_count: u64 = 1u64
+            for hi in 0u64..history.len() {
+                if history.get_view(hi) is .Some(prev_e) {
+                    if prev_e == entry {
+                        rep_count += 1u64
+                    }
+                }
+            }
+            history.push(move entry)
+            if rep_count >= 3u64 { has_threefold = true }
+            if rep_count >= 5u64 { has_fivefold = true }
+
+            let in_chk: bool = is_in_check(next)
+            let is_mate: bool = if in_chk {
+                let nml: MoveList = MoveList.new()
+                generate_legal_moves_into(next, mut nml)
+                nml.len == 0u64
+            } else {
+                false
+            }
+
+            plies.push(PlyRecord {
+                ply: i + 1u64,
+                move_number,
+                color,
+                san: canonical_san,
+                uci,
+                mv,
+                fen_after: format_fen(next),
+                zobrist_after: next.zobrist_hash,
+                repetition_count: rep_count,
+                is_check: in_chk,
+                is_checkmate: is_mate,
+            })
+            cur = next
+        }
+    }
+
+    GameReplay {
+        initial_position,
+        final_position: cur,
+        plies,
+        final_status: game_status(cur),
+        has_threefold_repetition: has_threefold,
+        has_fivefold_repetition: has_fivefold,
+        result: game.result,
+    }
+}
+
+/// Recursively validate all moves in a PGN move sequence AND all nested RAV variations.
+priv fn validate_move_tree(start_pos: Position, moves: Vec<PgnMoveNode>) fails { ChessError } {
+    let cur: Position = start_pos
+    for i in 0u64..moves.len() {
+        if moves.get_view(i) is .Some(node) {
+            let mv: Move = parse_san(cur, node.san)?
+            // Each RAV attached to `node` branches from `cur` (alternative to `mv`)
+            for vi in 0u64..node.variations.len() {
+                if node.variations.get_view(vi) is .Some(v) {
+                    validate_move_tree(cur, v.moves)?
+                }
+            }
+            cur = play_move(cur, mv)
+        }
+    }
+}
+
+/// Validate the main line and every nested RAV variation branch in `game` for 100% FIDE legality.
+pub fn validate_game_with_variations(game: PgnGame) fails { ChessError } {
+    let start_pos: Position = game_initial_position(game)?
+    validate_move_tree(start_pos, game.moves)?
+}
+
+/// Emit a recursive array of `PgnMoveNode`s into a `std.json.Writer`.
+priv fn write_moves_json(mut w: std.json.Writer, moves: Vec<PgnMoveNode>) {
+    w.begin_array()
+    for i in 0u64..moves.len() {
+        if moves.get_view(i) is .Some(node) {
+            w.begin_object()
+            w.field_str("san", node.san)
+            if node.nags.len() > 0u64 {
+                w.key("nags")
+                w.begin_array()
+                for ni in 0u64..node.nags.len() {
+                    w.u64(node.nags[ni].to_u64())
+                }
+                w.end_array()
+            }
+            if node.comments.len() > 0u64 {
+                w.key("comments")
+                w.begin_array()
+                for ci in 0u64..node.comments.len() {
+                    if node.comments.get_view(ci) is .Some(cmt) {
+                        w.str(cmt)
+                    }
+                }
+                w.end_array()
+            }
+            if node.variations.len() > 0u64 {
+                w.key("variations")
+                w.begin_array()
+                for vi in 0u64..node.variations.len() {
+                    if node.variations.get_view(vi) is .Some(v) {
+                        w.begin_object()
+                        if v.leading_comments.len() > 0u64 {
+                            w.key("leading_comments")
+                            w.begin_array()
+                            for lci in 0u64..v.leading_comments.len() {
+                                if v.leading_comments.get_view(lci) is .Some(lc) {
+                                    w.str(lc)
+                                }
+                            }
+                            w.end_array()
+                        }
+                        w.key("moves")
+                        write_moves_json(mut w, v.moves)
+                        w.end_object()
+                    }
+                }
+                w.end_array()
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+}
+
+/// Format a `GameStatus` as a lowercase JSON string identifier.
+priv fn game_status_label(st: GameStatus) -> str {
+    match st {
+        .Playing => "playing",
+        .Checkmate { winner } => match winner {
+            .White => "checkmate_white_wins",
+            .Black => "checkmate_black_wins",
+        },
+        .Stalemate => "stalemate",
+        .InsufficientMaterial => "insufficient_material",
+        .FiftyMoveRule => "fifty_move_rule",
+        .SeventyFiveMoveRule => "seventy_five_move_rule",
+    }
+}
+
+/// Format a `u64` Zobrist hash as a 16-character lowercase hex string (`"0123456789abcdef"`).
+pub fn format_zobrist_hex(hash: u64) -> str {
+    let hex_digits: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    loop {
+        let nib: u64 = (hash >> shift) & 15u64
+        out.push_byte(hex_digits[nib])
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+/// Export a parsed `PgnGame` to RFC 8259 JSON via `std.json.Writer`.
+pub fn game_to_json(game: PgnGame) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+
+    w.key("tags")
+    w.begin_object()
+    for i in 0u64..game.tags.len() {
+        if game.tags.get_view(i) is .Some(t) {
+            w.field_str(t.name, t.value)
+        }
+    }
+    w.end_object()
+
+    w.field_str("result", game.result.to_str())
+
+    if game.leading_comments.len() > 0u64 {
+        w.key("leading_comments")
+        w.begin_array()
+        for ci in 0u64..game.leading_comments.len() {
+            if game.leading_comments.get_view(ci) is .Some(lc) {
+                w.str(lc)
+            }
+        }
+        w.end_array()
+    }
+
+    w.key("moves")
+    write_moves_json(mut w, game.moves)
+
+    w.end_object()
+    w.finish()
+}
+
+/// Export a `PgnGame` together with its verified `GameReplay` to RFC 8259 JSON via `std.json.Writer`.
+pub fn replay_to_json(game: PgnGame, replay: GameReplay) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+
+    w.key("tags")
+    w.begin_object()
+    for i in 0u64..game.tags.len() {
+        if game.tags.get_view(i) is .Some(t) {
+            w.field_str(t.name, t.value)
+        }
+    }
+    w.end_object()
+
+    w.field_str("result", replay.result.to_str())
+    w.field_str("initial_fen", format_fen(replay.initial_position))
+    w.field_str("final_fen", format_fen(replay.final_position))
+    w.field_str("final_status", game_status_label(replay.final_status))
+    w.field_bool("has_threefold_repetition", replay.has_threefold_repetition)
+    w.field_bool("has_fivefold_repetition", replay.has_fivefold_repetition)
+
+    w.key("plies")
+    w.begin_array()
+    for i in 0u64..replay.plies.len() {
+        if replay.plies.get_view(i) is .Some(p) {
+            w.begin_object()
+            w.field_u64("ply", p.ply)
+            w.field_u64("move_number", p.move_number.to_u64())
+            w.field_str("color", match p.color { .White => "white", .Black => "black" })
+            w.field_str("san", p.san)
+            w.field_str("uci", p.uci)
+            w.field_str("fen_after", p.fen_after)
+            w.field_str("zobrist_after", format_zobrist_hex(p.zobrist_after))
+            w.field_u64("repetition_count", p.repetition_count)
+            w.field_bool("is_check", p.is_check)
+            w.field_bool("is_checkmate", p.is_checkmate)
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}

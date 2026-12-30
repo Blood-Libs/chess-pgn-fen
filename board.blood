@@ -1,0 +1,650 @@
+/// Core 64-bit bitboard chess representation: `Color`, `Role`, `Piece`, `Square`,
+/// `CastlingRights`, `Move`, `MoveFlag`, fixed-capacity zero-alloc `MoveList`,
+/// `Position`, and terminal `GameStatus`.
+namespace chess_pgn_fen
+
+/// Side to move or piece color.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Color {
+    /// White pieces (moving from rank 1 toward rank 8).
+    White,
+    /// Black pieces (moving from rank 8 toward rank 1).
+    Black,
+}
+
+/// Return the opposite side (`White <-> Black`).
+@inline
+pub fn Color.flip(c: Color) -> Color {
+    match c {
+        .White => .Black,
+        .Black => .White,
+    }
+}
+
+/// Return the 0-based color index (`0` for White, `1` for Black).
+@inline
+pub fn Color.index(c: Color) -> u64 {
+    match c {
+        .White => 0u64,
+        .Black => 1u64,
+    }
+}
+
+/// Return the single ASCII FEN byte for `c` (`'w'` or `'b'`).
+@inline
+pub fn Color.to_fen_byte(c: Color) -> u8 {
+    match c {
+        .White => 119u8,
+        .Black => 98u8,
+    }
+}
+
+/// Chess piece role (uncolored).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Role {
+    /// Pawn (`P`/`p`).
+    Pawn,
+    /// Knight (`N`/`n`).
+    Knight,
+    /// Bishop (`B`/`b`).
+    Bishop,
+    /// Rook (`R`/`r`).
+    Rook,
+    /// Queen (`Q`/`q`).
+    Queen,
+    /// King (`K`/`k`).
+    King,
+}
+
+/// Return the 0-based role index (`0=Pawn, 1=Knight, 2=Bishop, 3=Rook, 4=Queen, 5=King`).
+@inline
+pub fn Role.index(r: Role) -> u64 {
+    match r {
+        .Pawn => 0u64,
+        .Knight => 1u64,
+        .Bishop => 2u64,
+        .Rook => 3u64,
+        .Queen => 4u64,
+        .King => 5u64,
+    }
+}
+
+/// Return the uppercase SAN/FEN ASCII byte for `r` (`P`, `N`, `B`, `R`, `Q`, `K`).
+@inline
+pub fn Role.to_upper_byte(r: Role) -> u8 {
+    match r {
+        .Pawn => 80u8,
+        .Knight => 78u8,
+        .Bishop => 66u8,
+        .Rook => 82u8,
+        .Queen => 81u8,
+        .King => 75u8,
+    }
+}
+
+/// Return the lowercase UCI/FEN ASCII byte for `r` (`p`, `n`, `b`, `r`, `q`, `k`).
+@inline
+pub fn Role.to_lower_byte(r: Role) -> u8 {
+    match r {
+        .Pawn => 112u8,
+        .Knight => 110u8,
+        .Bishop => 98u8,
+        .Rook => 114u8,
+        .Queen => 113u8,
+        .King => 107u8,
+    }
+}
+
+/// Parse an uppercase or lowercase piece letter into a `Role`.
+@inline
+pub fn Role.from_byte(b: u8) -> Option<Role> {
+    match b {
+        80u8 | 112u8 => .Some(.Pawn),
+        78u8 | 110u8 => .Some(.Knight),
+        66u8 | 98u8 => .Some(.Bishop),
+        82u8 | 114u8 => .Some(.Rook),
+        81u8 | 113u8 => .Some(.Queen),
+        75u8 | 107u8 => .Some(.King),
+        _ => .None,
+    }
+}
+
+/// True iff `r` is a legal pawn promotion role (`Knight`, `Bishop`, `Rook`, or `Queen`).
+@inline
+pub fn Role.is_promotion(r: Role) -> bool {
+    match r {
+        .Knight | .Bishop | .Rook | .Queen => true,
+        .Pawn | .King => false,
+    }
+}
+
+/// A colored chess piece (`Color` + `Role`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Piece {
+    /// Side owning the piece.
+    pub color: Color,
+    /// Piece type.
+    pub role: Role,
+}
+
+/// Return the FEN ASCII byte for `p` (`PNBRQK` for White, `pnbrqk` for Black).
+@inline
+pub fn Piece.to_fen_byte(p: Piece) -> u8 {
+    match p.color {
+        .White => p.role.to_upper_byte(),
+        .Black => p.role.to_lower_byte(),
+    }
+}
+
+/// Decode a FEN ASCII piece byte (`PNBRQKpnbrqk`) into a `Piece`.
+@inline
+pub fn Piece.from_fen_byte(b: u8) -> Option<Piece> {
+    match b {
+        80u8 => .Some(Piece { color: .White, role: .Pawn }),
+        78u8 => .Some(Piece { color: .White, role: .Knight }),
+        66u8 => .Some(Piece { color: .White, role: .Bishop }),
+        82u8 => .Some(Piece { color: .White, role: .Rook }),
+        81u8 => .Some(Piece { color: .White, role: .Queen }),
+        75u8 => .Some(Piece { color: .White, role: .King }),
+        112u8 => .Some(Piece { color: .Black, role: .Pawn }),
+        110u8 => .Some(Piece { color: .Black, role: .Knight }),
+        98u8 => .Some(Piece { color: .Black, role: .Bishop }),
+        114u8 => .Some(Piece { color: .Black, role: .Rook }),
+        113u8 => .Some(Piece { color: .Black, role: .Queen }),
+        107u8 => .Some(Piece { color: .Black, role: .King }),
+        _ => .None,
+    }
+}
+
+/// Return the Zobrist piece index in `0..=11` (`color.index() * 6 + role.index()`).
+@inline
+pub fn Piece.zobrist_index(p: Piece) -> u64 {
+    p.color.index() * 6u64 + p.role.index()
+}
+
+/// A board square encoded as `0..=63` (`a1 = 0, b1 = 1, ..., h1 = 7, a2 = 8, ..., h8 = 63`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Square {
+    /// Little-endian rank-file index (`rank * 8 + file`, in `0..=63`).
+    pub raw: u8,
+}
+
+/// Key board square constants (`a1=0..h8=63`).
+pub const SQ_A1: Square = Square { raw: 0u8 }
+/// Square `b1` (index 1).
+pub const SQ_B1: Square = Square { raw: 1u8 }
+/// Square `c1` (index 2).
+pub const SQ_C1: Square = Square { raw: 2u8 }
+/// Square `d1` (index 3).
+pub const SQ_D1: Square = Square { raw: 3u8 }
+/// Square `e1` (index 4).
+pub const SQ_E1: Square = Square { raw: 4u8 }
+/// Square `f1` (index 5).
+pub const SQ_F1: Square = Square { raw: 5u8 }
+/// Square `g1` (index 6).
+pub const SQ_G1: Square = Square { raw: 6u8 }
+/// Square `h1` (index 7).
+pub const SQ_H1: Square = Square { raw: 7u8 }
+/// Square `a8` (index 56).
+pub const SQ_A8: Square = Square { raw: 56u8 }
+/// Square `b8` (index 57).
+pub const SQ_B8: Square = Square { raw: 57u8 }
+/// Square `c8` (index 58).
+pub const SQ_C8: Square = Square { raw: 58u8 }
+/// Square `d8` (index 59).
+pub const SQ_D8: Square = Square { raw: 59u8 }
+/// Square `e8` (index 60).
+pub const SQ_E8: Square = Square { raw: 60u8 }
+/// Square `f8` (index 61).
+pub const SQ_F8: Square = Square { raw: 61u8 }
+/// Square `g8` (index 62).
+pub const SQ_G8: Square = Square { raw: 62u8 }
+/// Square `h8` (index 63).
+pub const SQ_H8: Square = Square { raw: 63u8 }
+
+/// Construct a `Square` from a validated `0..=63` index.
+@inline
+pub fn Square.from_raw(raw: u8) -> Square fails { ChessError } {
+    if raw >= 64u8 { fail .InvalidSquare { at: 0u64 } }
+    Square { raw }
+}
+
+/// Construct a `Square` from `file` (`0..=7`, `a..h`) and `rank` (`0..=7`, `1..8`).
+@inline
+pub fn Square.from_coords(file: u8, rank: u8) -> Square fails { ChessError } {
+    if file >= 8u8 || rank >= 8u8 { fail .InvalidSquare { at: 0u64 } }
+    Square { raw: (rank << 3u8) | file }
+}
+
+/// Construct a `Square` directly from an already bounds-checked `0..=63` index.
+@inline
+priv fn sq_unchecked(raw: u8) -> Square {
+    Square { raw }
+}
+
+/// Zero-allocation parser for a 2-byte algebraic square (`"a1".."h8"`) at `at` in `bytes`.
+@inline
+pub fn Square.parse_bytes_at(bytes: [u8], at: u64) -> Square fails { ChessError } {
+    if at + 2u64 > bytes.len() { fail .InvalidSquare { at } }
+    let f: u8 = bytes[at]
+    let r: u8 = bytes[at + 1u64]
+    if f < 97u8 || f > 104u8 || r < 49u8 || r > 56u8 {
+        fail .InvalidSquare { at }
+    }
+    Square { raw: ((r - 49u8) << 3u8) | (f - 97u8) }
+}
+
+/// Parse a 2-character algebraic square string (`"a1".."h8"`).
+pub fn Square.from_str(s: str) -> Square fails { ChessError } {
+    let b: [u8] = s
+    if b.len() != 2u64 { fail .InvalidSquare { at: 0u64 } }
+    Square.parse_bytes_at(b, 0u64)?
+}
+
+/// Return the 0-based file (`0 = a .. 7 = h`).
+@inline
+pub fn Square.file(sq: Square) -> u8 {
+    sq.raw & 7u8
+}
+
+/// Return the 0-based rank (`0 = rank 1 .. 7 = rank 8`).
+@inline
+pub fn Square.rank(sq: Square) -> u8 {
+    sq.raw >> 3u8
+}
+
+/// Return the ASCII file byte (`'a'..'h'`).
+@inline
+pub fn Square.file_byte(sq: Square) -> u8 {
+    97u8 + (sq.raw & 7u8)
+}
+
+/// Return the ASCII rank byte (`'1'..'8'`).
+@inline
+pub fn Square.rank_byte(sq: Square) -> u8 {
+    49u8 + (sq.raw >> 3u8)
+}
+
+/// Return the single-bit bitboard mask `1 << sq.raw`.
+@inline
+pub fn Square.bit(sq: Square) -> u64 {
+    1u64 << sq.raw.to_u64()
+}
+
+/// Append the 2-byte algebraic coordinate of `sq` to `out`.
+@inline
+pub fn Square.write_bytes(sq: Square, mut out: std.bytes.Bytes) {
+    out.push_byte(sq.file_byte())
+    out.push_byte(sq.rank_byte())
+}
+
+/// Format `sq` as a 2-character algebraic string (`"a1".."h8"`).
+pub fn Square.to_str(sq: Square) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    sq.write_bytes(mut out)
+    out.to_str() ?? "a1"
+}
+
+/// 4-bit castling availability bitmask (`K = 1, Q = 2, k = 4, q = 8`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CastlingRights {
+    /// Bitmask in `0..=15`: bit 0 = White O-O, bit 1 = White O-O-O, bit 2 = Black O-O, bit 3 = Black O-O-O.
+    pub bits: u8,
+}
+
+/// White kingside castling bit (`K`).
+pub const CASTLE_WK: u8 = 1u8
+/// White queenside castling bit (`Q`).
+pub const CASTLE_WQ: u8 = 2u8
+/// Black kingside castling bit (`k`).
+pub const CASTLE_BK: u8 = 4u8
+/// Black queenside castling bit (`q`).
+pub const CASTLE_BQ: u8 = 8u8
+
+/// Empty castling rights (`-`).
+pub fn CastlingRights.none() -> CastlingRights {
+    CastlingRights { bits: 0u8 }
+}
+
+/// All four castling rights (`KQkq`).
+pub fn CastlingRights.all() -> CastlingRights {
+    CastlingRights { bits: 15u8 }
+}
+
+/// True iff White can castle kingside (`K`).
+@inline
+pub fn CastlingRights.has_wk(c: CastlingRights) -> bool {
+    (c.bits & CASTLE_WK) != 0u8
+}
+
+/// True iff White can castle queenside (`Q`).
+@inline
+pub fn CastlingRights.has_wq(c: CastlingRights) -> bool {
+    (c.bits & CASTLE_WQ) != 0u8
+}
+
+/// True iff Black can castle kingside (`k`).
+@inline
+pub fn CastlingRights.has_bk(c: CastlingRights) -> bool {
+    (c.bits & CASTLE_BK) != 0u8
+}
+
+/// True iff Black can castle queenside (`q`).
+@inline
+pub fn CastlingRights.has_bq(c: CastlingRights) -> bool {
+    (c.bits & CASTLE_BQ) != 0u8
+}
+
+/// True iff no castling rights remain.
+@inline
+pub fn CastlingRights.is_empty(c: CastlingRights) -> bool {
+    c.bits == 0u8
+}
+
+/// Format castling rights in canonical FEN notation (`"KQkq"` subset or `"-"`).
+pub fn CastlingRights.to_str(c: CastlingRights) -> str {
+    if c.bits == 0u8 { return "-" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    if c.has_wk() { out.push_byte(75u8) }
+    if c.has_wq() { out.push_byte(81u8) }
+    if c.has_bk() { out.push_byte(107u8) }
+    if c.has_bq() { out.push_byte(113u8) }
+    out.to_str() ?? "-"
+}
+
+/// Special-move classification for a chess `Move`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MoveFlag {
+    /// Quiet move or regular capture.
+    Normal,
+    /// Pawn two-square advance from its starting rank (sets en passant target).
+    DoublePawnPush,
+    /// Kingside castling (`O-O`, king `e1->g1` or `e8->g8`).
+    KingCastle,
+    /// Queenside castling (`O-O-O`, king `e1->c1` or `e8->c8`).
+    QueenCastle,
+    /// En passant pawn capture.
+    EnPassant,
+    /// Pawn promotion (push or capture) to `Move.promotion`.
+    Promotion,
+}
+
+/// A legal chess move encoded as a compact `Copy` value type.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Move {
+    /// Origin square.
+    pub from: Square,
+    /// Destination square (for castling, the king's destination `g1`/`c1`/`g8`/`c8`).
+    pub to: Square,
+    /// Promoted piece role when `flag == .Promotion`, otherwise `.None`.
+    pub promotion: Option<Role>,
+    /// Move classification (normal, double push, castle, en passant, or promotion).
+    pub flag: MoveFlag,
+}
+
+/// Construct a null sentinel move used to initialize fixed-capacity stack arrays.
+@inline
+pub fn Move.null() -> Move {
+    Move { from: SQ_A1, to: SQ_A1, promotion: .None, flag: .Normal }
+}
+
+/// Construct a normal move or capture.
+@inline
+pub fn Move.normal(from: Square, to: Square) -> Move {
+    Move { from, to, promotion: .None, flag: .Normal }
+}
+
+/// Construct a double pawn push move.
+@inline
+pub fn Move.double_push(from: Square, to: Square) -> Move {
+    Move { from, to, promotion: .None, flag: .DoublePawnPush }
+}
+
+/// Construct a castling move.
+@inline
+pub fn Move.castle(from: Square, to: Square, kingside: bool) -> Move {
+    Move { from, to, promotion: .None, flag: if kingside { .KingCastle } else { .QueenCastle } }
+}
+
+/// Construct an en passant capture move.
+@inline
+pub fn Move.en_passant(from: Square, to: Square) -> Move {
+    Move { from, to, promotion: .None, flag: .EnPassant }
+}
+
+/// Construct a pawn promotion move.
+@inline
+pub fn Move.promote(from: Square, to: Square, promo: Role) -> Move {
+    Move { from, to, promotion: .Some(promo), flag: .Promotion }
+}
+
+/// Maximum number of legal moves stored in a stack-allocated `MoveList` (exceeds max reachable 218).
+pub const MAX_MOVES: u64 = 256u64
+
+/// Fixed-capacity, zero-heap-allocation legal move buffer (`[Move; 256]`).
+pub struct MoveList {
+    /// Backing fixed-size move array (valid elements occupy `0..len`).
+    pub moves: [Move; 256],
+    /// Number of moves currently stored in `moves`.
+    pub len: u64,
+}
+
+/// Construct an empty stack-allocated `MoveList` with zero heap allocations.
+@inline
+pub fn MoveList.new() -> MoveList {
+    MoveList { moves: [Move.null(); 256], len: 0u64 }
+}
+
+/// Clear `list` in place without allocating.
+@inline
+pub fn MoveList.clear(mut list: MoveList) {
+    list.len = 0u64
+}
+
+/// Push `mv` onto `list` if capacity (`256`) permits.
+@inline
+pub fn MoveList.push(mut list: MoveList, mv: Move) {
+    if list.len < MAX_MOVES {
+        list.moves[list.len] = mv
+        list.len += 1u64
+    }
+}
+
+/// Number of moves in `list`.
+@inline
+pub fn MoveList.len(list: MoveList) -> u64 {
+    list.len
+}
+
+/// True iff `list` contains no moves.
+@inline
+pub fn MoveList.is_empty(list: MoveList) -> bool {
+    list.len == 0u64
+}
+
+/// Copy `list` into a heap-allocated `Vec<Move>`.
+pub fn MoveList.to_vec(list: MoveList) -> Vec<Move> {
+    let out: Vec<Move> = Vec.with_capacity<Move>(list.len)
+    for i in 0u64..list.len {
+        out.push(list.moves[i])
+    }
+    out
+}
+
+/// True iff `list` contains a move equal to `mv`.
+pub fn MoveList.contains(list: MoveList, mv: Move) -> bool {
+    for i in 0u64..list.len {
+        if list.moves[i] == mv {
+            return true
+        }
+    }
+    false
+}
+
+/// Complete 64-bit bitboard chess position (`Copy`, zero heap allocations).
+///
+/// Stores 6 piece-type bitboards + 2 color occupancy bitboards + side to move,
+/// castling availability, en passant target square, halfmove clock, fullmove number,
+/// and incrementally maintained 64-bit Zobrist hash.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    /// Bitboard of all pawns (White and Black).
+    pub pawns: u64,
+    /// Bitboard of all knights.
+    pub knights: u64,
+    /// Bitboard of all bishops.
+    pub bishops: u64,
+    /// Bitboard of all rooks.
+    pub rooks: u64,
+    /// Bitboard of all queens.
+    pub queens: u64,
+    /// Bitboard of all kings.
+    pub kings: u64,
+    /// Bitboard of all White pieces.
+    pub white: u64,
+    /// Bitboard of all Black pieces.
+    pub black: u64,
+    /// Active side to move.
+    pub turn: Color,
+    /// Castling availability (`KQkq` 4-bit mask).
+    pub castling: CastlingRights,
+    /// En passant target square (rank 3 when Black to move, rank 6 when White to move), or `.None`.
+    pub ep_square: Option<Square>,
+    /// Halfmove clock since last pawn push or capture (for 50/75-move draw rules).
+    pub halfmove_clock: u32,
+    /// 1-based fullmove counter (increments after each Black move).
+    pub fullmove_number: u32,
+    /// Incrementally maintained deterministic 64-bit Zobrist hash (`== zobrist_recompute(pos)`).
+    pub zobrist_hash: u64,
+}
+
+/// Construct an empty chess board (primarily used internally by parsers).
+pub fn Position.empty() -> Position {
+    Position {
+        pawns: 0u64,
+        knights: 0u64,
+        bishops: 0u64,
+        rooks: 0u64,
+        queens: 0u64,
+        kings: 0u64,
+        white: 0u64,
+        black: 0u64,
+        turn: .White,
+        castling: CastlingRights.none(),
+        ep_square: .None,
+        halfmove_clock: 0u32,
+        fullmove_number: 1u32,
+        zobrist_hash: 0u64,
+    }
+}
+
+/// Construct the standard FIDE starting chess position (`rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1`).
+pub fn Position.startpos() -> Position {
+    let pos: Position = Position {
+        pawns: 0x00FF_0000_0000_FF00u64,
+        knights: 0x4200_0000_0000_0042u64,
+        bishops: 0x2400_0000_0000_0024u64,
+        rooks: 0x8100_0000_0000_0081u64,
+        queens: 0x0800_0000_0000_0008u64,
+        kings: 0x1000_0000_0000_0010u64,
+        white: 0x0000_0000_0000_FFFFu64,
+        black: 0xFFFF_0000_0000_0000u64,
+        turn: .White,
+        castling: CastlingRights.all(),
+        ep_square: .None,
+        halfmove_clock: 0u32,
+        fullmove_number: 1u32,
+        zobrist_hash: 0u64,
+    }
+    pos.zobrist_hash = zobrist_recompute(pos)
+    pos
+}
+
+/// Bitboard of all occupied squares (`pos.white | pos.black`).
+@inline
+pub fn Position.occupied(pos: Position) -> u64 {
+    pos.white | pos.black
+}
+
+/// Bitboard of all pieces belonging to `color`.
+@inline
+pub fn Position.color_bb(pos: Position, color: Color) -> u64 {
+    match color {
+        .White => pos.white,
+        .Black => pos.black,
+    }
+}
+
+/// Bitboard of all pieces with `role` (both colors).
+@inline
+pub fn Position.role_bb(pos: Position, role: Role) -> u64 {
+    match role {
+        .Pawn => pos.pawns,
+        .Knight => pos.knights,
+        .Bishop => pos.bishops,
+        .Rook => pos.rooks,
+        .Queen => pos.queens,
+        .King => pos.kings,
+    }
+}
+
+/// Bitboard of all pieces with `color` and `role`.
+@inline
+pub fn Position.piece_bb(pos: Position, color: Color, role: Role) -> u64 {
+    pos.color_bb(color) & pos.role_bb(role)
+}
+
+/// Return the piece occupying `sq`, or `.None` if empty.
+@inline
+pub fn Position.piece_at(pos: Position, sq: Square) -> Option<Piece> {
+    let bit: u64 = sq.bit()
+    let color: Color = if (pos.white & bit) != 0u64 {
+        .White
+    } else if (pos.black & bit) != 0u64 {
+        .Black
+    } else {
+        return .None
+    }
+    let role: Role = if (pos.pawns & bit) != 0u64 {
+        .Pawn
+    } else if (pos.knights & bit) != 0u64 {
+        .Knight
+    } else if (pos.bishops & bit) != 0u64 {
+        .Bishop
+    } else if (pos.rooks & bit) != 0u64 {
+        .Rook
+    } else if (pos.queens & bit) != 0u64 {
+        .Queen
+    } else {
+        .King
+    }
+    .Some(Piece { color, role })
+}
+
+/// Return the king square for `color`, or `.None` if absent.
+@inline
+pub fn Position.king_square(pos: Position, color: Color) -> Option<Square> {
+    let kb: u64 = pos.kings & pos.color_bb(color)
+    if kb == 0u64 {
+        .None
+    } else {
+        .Some(sq_unchecked(kb.trailing_zeros().to_u8()))
+    }
+}
+
+/// Terminal or ongoing FIDE game status for a `Position`.
+@derive(Copy, Eq, Show)
+pub enum GameStatus {
+    /// Game is still in progress with at least one legal move and no automatic/50-move draw triggered.
+    Playing,
+    /// Side to move is in check with zero legal moves; `winner` is the opposing side.
+    Checkmate { pub winner: Color },
+    /// Side to move is not in check and has zero legal moves (draw).
+    Stalemate,
+    /// Neither side has sufficient mating material (K vs K, K+N vs K, K+B vs K, or same-colored bishops only).
+    InsufficientMaterial,
+    /// Halfmove clock reached 100 halfmoves (50 full moves without pawn push or capture — claimable draw).
+    FiftyMoveRule,
+    /// Halfmove clock reached 150 halfmoves (75 full moves — automatic FIDE Art. 9.6.2 draw).
+    SeventyFiveMoveRule,
+}
