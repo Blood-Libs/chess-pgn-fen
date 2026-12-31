@@ -1,5 +1,9 @@
 # `chess_pgn_fen`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/chess-pgn-fen@v0.2.0 --name chess_pgn_fen` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) 64-bit bitboard chess rules engine, Perft verifier, deterministic Zobrist hasher, FEN/EPD parser & formatter, SAN/PGN (Seven Tag Roster, RAV, NAG, comments, multi-game archives, full replay, threefold/fivefold repetition, RFC 8259 JSON export) engine, and UCI protocol parser & formatter.
 
 - **Pure & Capability-Free:** `caps: []`, `0 unsafe`, `0 extern service`, zero OS/disk/clock I/O, zero external dependencies (standard library `std` only).
@@ -114,6 +118,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `cozy-chess` 0.3.4 using identical fixtures, identical FNV-1a 64-bit output checksums (`10563168887587580436`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 99-chess-pgn-fen Benchmark Workload (FIDE FEN Parsing & Exact Perft Legal Move Generation)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.149 ms/call | 0.405 ms/call | **Blood 2.72× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1668 KiB | 2660 KiB | -37% |
+| **Native ELF binary** (stripped release) | 239.5 KiB | 1085.8 KiB | -78% |
+| **Release build time** (cold) | 2.2s | 6.1s | 2.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.175 ms/call | 0.517 ms/call | **Blood 2.96× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 96.7 KiB / **23.4 KiB** | 1528.0 KiB / 102.6 KiB | -77% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 83.8 KiB / **21.7 KiB** | 1250.7 KiB / 144.2 KiB | -85% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0` (1.52s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.72× faster natively** (`0.149 ms` vs `0.405 ms`) and **Blood is 2.96× faster in WASM32** (-85% `Oz` gz), with `0 unsafe`, `caps: []`, -78% native ELF, and -37% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
