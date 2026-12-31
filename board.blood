@@ -217,7 +217,7 @@ pub fn Square.from_coords(file: u8, rank: u8) -> Square fails { ChessError } {
 }
 
 /// Construct a `Square` directly from an already bounds-checked `0..=63` index.
-@inline
+@inline(always)
 priv fn sq_unchecked(raw: u8) -> Square {
     Square { raw }
 }
@@ -266,9 +266,10 @@ pub fn Square.rank_byte(sq: Square) -> u8 {
 }
 
 /// Return the single-bit bitboard mask `1 << sq.raw`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Square.bit(sq: Square) -> u64 {
-    1u64 << sq.raw.to_u64()
+    1u64 << (sq.raw.to_u64() & 63u64)
 }
 
 /// Append the 2-byte algebraic coordinate of `sq` to `out`.
@@ -561,13 +562,13 @@ pub fn Position.startpos() -> Position {
 }
 
 /// Bitboard of all occupied squares (`pos.white | pos.black`).
-@inline
+@inline(always)
 pub fn Position.occupied(pos: Position) -> u64 {
     pos.white | pos.black
 }
 
 /// Bitboard of all pieces belonging to `color`.
-@inline
+@inline(always)
 pub fn Position.color_bb(pos: Position, color: Color) -> u64 {
     match color {
         .White => pos.white,

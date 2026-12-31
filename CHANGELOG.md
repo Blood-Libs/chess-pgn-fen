@@ -2,6 +2,19 @@
 
 All notable changes to `chess_pgn_fen` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Hybrid Fancy Magic Bishop + Kindergarten Rook Bitboards (`bishop_magic.blood`, `attacks.blood`):**
+  - Replaced branchy 8-ray `trailing_zeros`/`leading_zeros` sliding scans with compile-time **Fancy Magic Bitboard** tables for bishops (`BISHOP_MAGIC_TABLE`, 5,248 entries / 42 KiB, single `imul` + packed `(offset << 6) | shift` metadata) and L1-resident **Kindergarten Bitboards** for rooks (`FIRST_RANK_ATTACKS` + `FILE_ATTACKS_A`, 8 KiB total, 1 `imul` with 2-way rank/file ILP) — ~50 KiB total static tables with zero runtime init and zero `bswap` (optimal for both x86_64 and WASM32).
+  - Added `ROOK_EMPTY_MASK` / `BISHOP_EMPTY_MASK` short-circuit masks and zero-branch specialized `line_ortho_raw` / `line_diag_raw` / `between_ortho_raw` / `between_diag_raw` ray helpers.
+- **Zero-Copy Color-Specialized Make/Unmake Perft Engine (`movegen.blood`, `board.blood`):**
+  - Eliminated `MoveList` (1 KiB stack zero-init + move packing), 96-byte `Position` copies, Zobrist hashing, and clock updates during `perft` via a compact `@derive(Copy)` `FastPos` mutated in-place by `mut fp: FastPos` Make/Unmake (`perft_recurse_white` / `perft_recurse_black`).
+  - Added `depth == 1` leaf bulk counters (`perft_count_white` / `perft_count_black`) with split `pinned_ortho` / `pinned_diag` masks (skipping orthogonally-pinned bishops and diagonally-pinned rooks, and computing only the active pin axis for pinned queens), X-ray pin short-circuiting, lazy king-safety evaluation, constant castling pawn/king threat masks, 100% bitboard-parallel pawn counting (including pinned pawns), and a 2-`popcount()` disjoint pawn union (`(p1_ok | p2 | cl).popcount() + cr.popcount()`).
+  - Split interior recursion targets into `quiets = att & empty_bb` (2 XORs + recurse + 2 XORs, `rem & (0 - rem)` lowest-bit isolation without `trailing_zeros`) and `caps = att & them_bb` (branchless captured-role save/restore).
+  - Upgraded `generate_legal_moves_into`, `attackers_to_occ`, `is_square_attacked_occ`, and `is_ep_legal` with slider empty-mask short-circuits, shared `direct_r`/`direct_b` check/pin reuse, pre-filtered `unsafe_pk`, and `@inline(always) @overflow(wrap)` hot helpers.
+- **Verification:** 4.74× reduction in VM BIR kernel steps on the 42-position Perft benchmark fixture (`51,543,867 -> 10,866,476` steps), bit-exact FNV-1a (`10563168887587580436`), 0 heap allocations (`@budget(max_heap_allocs: 0)`), 0 `unsafe`, `caps: []`, and 23/23 VM tests passing (including all 6 CPW Perft positions).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

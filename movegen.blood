@@ -4,35 +4,41 @@
 namespace chess_pgn_fen
 
 /// Return a bitboard of all pieces of `by_color` attacking `sq` under occupancy `occ`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn attackers_to_occ(pos: Position, sq: Square, by_color: Color, occ: u64) -> u64 {
     let their_bb: u64 = pos.color_bb(by_color)
-    let idx: u64 = sq.raw.to_u64()
+    let idx: u64 = sq.raw.to_u64() & 63u64
     let pawn_mask: u64 = match by_color {
         .White => BLACK_PAWN_ATTACKS[idx],
         .Black => WHITE_PAWN_ATTACKS[idx],
     }
-    let att_pawns: u64 = pawn_mask & pos.pawns & their_bb
-    let att_knights: u64 = KNIGHT_ATTACKS[idx] & pos.knights & their_bb
-    let att_kings: u64 = KING_ATTACKS[idx] & pos.kings & their_bb
+    let att: u64 = (pawn_mask & pos.pawns & their_bb)
+        | (KNIGHT_ATTACKS[idx] & pos.knights & their_bb)
+        | (KING_ATTACKS[idx] & pos.kings & their_bb)
     let diag_sliders: u64 = (pos.bishops | pos.queens) & their_bb
-    let att_diag: u64 = if diag_sliders != 0u64 { bishop_attacks(sq, occ) & diag_sliders } else { 0u64 }
+    if (BISHOP_EMPTY_MASK[idx] & diag_sliders) != 0u64 {
+        att = att | (bishop_attacks_raw(idx, occ) & diag_sliders)
+    }
     let ortho_sliders: u64 = (pos.rooks | pos.queens) & their_bb
-    let att_ortho: u64 = if ortho_sliders != 0u64 { rook_attacks(sq, occ) & ortho_sliders } else { 0u64 }
-    att_pawns | att_knights | att_kings | att_diag | att_ortho
+    if (ROOK_EMPTY_MASK[idx] & ortho_sliders) != 0u64 {
+        att = att | (rook_attacks_raw(idx, occ) & ortho_sliders)
+    }
+    att
 }
 
 /// Return a bitboard of all pieces of `by_color` attacking `sq` in `pos`.
-@inline
+@inline(always)
 pub fn attackers_to(pos: Position, sq: Square, by_color: Color) -> u64 {
     attackers_to_occ(pos, sq, by_color, pos.occupied())
 }
 
 /// Fast short-circuit check whether `sq` is attacked by `by_color` under occupancy `occ`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn is_square_attacked_occ(pos: Position, sq: Square, by_color: Color, occ: u64) -> bool {
     let their_bb: u64 = pos.color_bb(by_color)
-    let idx: u64 = sq.raw.to_u64()
+    let idx: u64 = sq.raw.to_u64() & 63u64
     let pawn_mask: u64 = match by_color {
         .White => BLACK_PAWN_ATTACKS[idx],
         .Black => WHITE_PAWN_ATTACKS[idx],
@@ -41,20 +47,28 @@ pub fn is_square_attacked_occ(pos: Position, sq: Square, by_color: Color, occ: u
     if (KNIGHT_ATTACKS[idx] & pos.knights & their_bb) != 0u64 { return true }
     if (KING_ATTACKS[idx] & pos.kings & their_bb) != 0u64 { return true }
     let ortho_sliders: u64 = (pos.rooks | pos.queens) & their_bb
-    if ortho_sliders != 0u64 && (rook_attacks(sq, occ) & ortho_sliders) != 0u64 { return true }
+    if (ROOK_EMPTY_MASK[idx] & ortho_sliders) != 0u64
+        && (rook_attacks_raw(idx, occ) & ortho_sliders) != 0u64
+    {
+        return true
+    }
     let diag_sliders: u64 = (pos.bishops | pos.queens) & their_bb
-    if diag_sliders != 0u64 && (bishop_attacks(sq, occ) & diag_sliders) != 0u64 { return true }
+    if (BISHOP_EMPTY_MASK[idx] & diag_sliders) != 0u64
+        && (bishop_attacks_raw(idx, occ) & diag_sliders) != 0u64
+    {
+        return true
+    }
     false
 }
 
 /// True iff `sq` is attacked by any piece of `by_color` in `pos`.
-@inline
+@inline(always)
 pub fn is_square_attacked(pos: Position, sq: Square, by_color: Color) -> bool {
     is_square_attacked_occ(pos, sq, by_color, pos.occupied())
 }
 
 /// True iff the side to move (`pos.turn`) currently has its king in check.
-@inline
+@inline(always)
 pub fn is_in_check(pos: Position) -> bool {
     match pos.king_square(pos.turn) {
         .Some(ksq) => is_square_attacked(pos, ksq, pos.turn.flip()),
@@ -62,46 +76,10 @@ pub fn is_in_check(pos: Position) -> bool {
     }
 }
 
-/// True iff `a`, `b`, and `c` all lie on the same rank, file, diagonal, or anti-diagonal.
-@inline
-priv fn aligned_squares(a: Square, b: Square, c: Square) -> bool {
-    let fa: u8 = a.file()
-    let ra: u8 = a.rank()
-    let fb: u8 = b.file()
-    let rb: u8 = b.rank()
-    let fc: u8 = c.file()
-    let rc: u8 = c.rank()
-    if ra == rb {
-        rc == ra
-    } else if fa == fb {
-        fc == fa
-    } else if (ra + 8u8 - fa) == (rb + 8u8 - fb) {
-        (rc + 8u8 - fc) == (ra + 8u8 - fa)
-    } else if (ra + fa) == (rb + fb) {
-        (rc + fc) == (ra + fa)
-    } else {
-        false
-    }
-}
-
 /// Bitboard of squares strictly between `a` and `b` if they share a rank, file, or diagonal, else `0`.
-@inline
+@inline(always)
 priv fn between_squares(a: Square, b: Square) -> u64 {
-    let fa: u8 = a.file()
-    let ra: u8 = a.rank()
-    let fb: u8 = b.file()
-    let rb: u8 = b.rank()
-    if fa == fb || ra == rb {
-        rook_attacks(a, b.bit()) & rook_attacks(b, a.bit())
-    } else {
-        let df: u8 = if fa >= fb { fa - fb } else { fb - fa }
-        let dr: u8 = if ra >= rb { ra - rb } else { rb - ra }
-        if df == dr {
-            bishop_attacks(a, b.bit()) & bishop_attacks(b, a.bit())
-        } else {
-            0u64
-        }
-    }
+    between_raw(a.raw.to_u64(), b.raw.to_u64())
 }
 
 /// Exact legality check for an en passant capture `from -> to` removing enemy pawn at `cap_sq`.
@@ -110,11 +88,12 @@ priv fn between_squares(a: Square, b: Square) -> u64 {
 /// capturing pawn placed on `to`, catching horizontal 5th/4th-rank rook/queen pins, diagonal pins,
 /// and check-evasion captures of a double-pushed checking pawn.
 @inline
+@overflow(wrap)
 priv fn is_ep_legal(pos: Position, king_sq: Square, us: Color, them: Color, occ: u64, from: Square, to: Square, cap_sq: Square) -> bool {
     let cap_bit: u64 = cap_sq.bit()
     let occ_after: u64 = (occ ^ from.bit() ^ cap_bit) | to.bit()
     let their_bb_after: u64 = pos.color_bb(them) ^ cap_bit
-    let kidx: u64 = king_sq.raw.to_u64()
+    let kidx: u64 = king_sq.raw.to_u64() & 63u64
     let pawn_mask: u64 = match them {
         .White => BLACK_PAWN_ATTACKS[kidx],
         .Black => WHITE_PAWN_ATTACKS[kidx],
@@ -123,9 +102,17 @@ priv fn is_ep_legal(pos: Position, king_sq: Square, us: Color, them: Color, occ:
     if (KNIGHT_ATTACKS[kidx] & pos.knights & their_bb_after) != 0u64 { return false }
     if (KING_ATTACKS[kidx] & pos.kings & their_bb_after) != 0u64 { return false }
     let ortho_sliders: u64 = (pos.rooks | pos.queens) & their_bb_after
-    if ortho_sliders != 0u64 && (rook_attacks(king_sq, occ_after) & ortho_sliders) != 0u64 { return false }
+    if (ROOK_EMPTY_MASK[kidx] & ortho_sliders) != 0u64
+        && (rook_attacks_raw(kidx, occ_after) & ortho_sliders) != 0u64
+    {
+        return false
+    }
     let diag_sliders: u64 = (pos.bishops | pos.queens) & their_bb_after
-    if diag_sliders != 0u64 && (bishop_attacks(king_sq, occ_after) & diag_sliders) != 0u64 { return false }
+    if (BISHOP_EMPTY_MASK[kidx] & diag_sliders) != 0u64
+        && (bishop_attacks_raw(kidx, occ_after) & diag_sliders) != 0u64
+    {
+        return false
+    }
     let _ = us
     true
 }
@@ -140,6 +127,7 @@ priv fn push_promotions(mut out: MoveList, from: Square, to: Square) {
 }
 
 /// Generate all 100% legal FIDE moves for `pos` into `out` with zero heap allocations.
+@overflow(wrap)
 pub fn generate_legal_moves_into(pos: Position, mut out: MoveList) {
     out.clear()
     let us: Color = pos.turn
@@ -148,295 +136,319 @@ pub fn generate_legal_moves_into(pos: Position, mut out: MoveList) {
     let them_bb: u64 = pos.color_bb(them)
     let occ: u64 = us_bb | them_bb
 
-    let king_sq: Square = match pos.king_square(us) {
-        .Some(sq) => sq,
-        .None => return,
+    let our_kings: u64 = pos.kings & us_bb
+    if our_kings == 0u64 {
+        return
     }
-    let king_bit: u64 = king_sq.bit()
+    let kidx: u64 = our_kings.trailing_zeros() & 63u64
+    let king_sq: Square = sq_unchecked(kidx.to_u8())
+    let king_bit: u64 = 1u64 << kidx
 
-    // 1. Checkers and check count
-    let checkers: u64 = attackers_to_occ(pos, king_sq, them, occ)
-    let num_checkers: u64 = checkers.popcount()
+    // 1. Checkers and pin discovery sharing king slider rays
+    let their_pawns: u64 = pos.pawns & them_bb
+    let their_knights: u64 = pos.knights & them_bb
+    let their_kings: u64 = pos.kings & them_bb
+    let ortho_sliders: u64 = (pos.rooks | pos.queens) & them_bb
+    let diag_sliders: u64 = (pos.bishops | pos.queens) & them_bb
 
-    // 2. Legal king moves (removing our king from occupancy so it cannot step backward along a check ray)
+    let pawn_chk_mask: u64 = match them {
+        .White => BLACK_PAWN_ATTACKS[kidx],
+        .Black => WHITE_PAWN_ATTACKS[kidx],
+    }
+    let checkers: u64 = (pawn_chk_mask & their_pawns)
+        | (KNIGHT_ATTACKS[kidx] & their_knights)
+        | (KING_ATTACKS[kidx] & their_kings)
+    let direct_r: u64 = 0u64
+    let has_ortho_cand: bool = (ROOK_EMPTY_MASK[kidx] & ortho_sliders) != 0u64
+    if has_ortho_cand {
+        direct_r = rook_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_r & ortho_sliders)
+    }
+    let direct_b: u64 = 0u64
+    let has_diag_cand: bool = (BISHOP_EMPTY_MASK[kidx] & diag_sliders) != 0u64
+    if has_diag_cand {
+        direct_b = bishop_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_b & diag_sliders)
+    }
+
+    // 2. Legal king moves (pre-filtered against enemy pawn and king attacks)
     let occ_no_king: u64 = occ ^ king_bit
-    let king_targets: u64 = KING_ATTACKS[king_sq.raw.to_u64()] & ~us_bb
-    let rem_k: u64 = king_targets
+    let their_pawn_att: u64 = match them {
+        .Black => ((their_pawns & ~FILE_A) >> 9u64) | ((their_pawns & ~FILE_H) >> 7u64),
+        .White => ((their_pawns & ~FILE_A) << 7u64) | ((their_pawns & ~FILE_H) << 9u64),
+    }
+    let their_king_att: u64 = if their_kings != 0u64 { KING_ATTACKS[their_kings.trailing_zeros() & 63u64] } else { 0u64 }
+    let unsafe_pk: u64 = their_pawn_att | their_king_att
+    let rem_k: u64 = KING_ATTACKS[kidx] & ~us_bb & ~unsafe_pk
     while rem_k != 0u64 {
-        let to_sq: Square = sq_unchecked(rem_k.trailing_zeros().to_u8())
-        if !is_square_attacked_occ(pos, to_sq, them, occ_no_king) {
-            out.push(Move.normal(king_sq, to_sq))
+        let to_idx: u64 = rem_k.trailing_zeros() & 63u64
+        if !is_sq_attacked_no_pk(to_idx, occ_no_king, their_knights, ortho_sliders, diag_sliders) {
+            out.push(Move.normal(king_sq, sq_unchecked(to_idx.to_u8())))
         }
-        rem_k = rem_k.clear_lowest()
+        rem_k = rem_k & (rem_k - 1u64)
     }
 
     // Double check: ONLY king moves are legal!
-    if num_checkers >= 2u64 {
+    if checkers != 0u64 && (checkers & (checkers - 1u64)) != 0u64 {
         return
     }
 
     // 3. Castling (only legal when not in check)
-    if num_checkers == 0u64 {
-        match us {
-            .White => {
-                if pos.castling.has_wk() && king_sq == SQ_E1 && (pos.rooks & pos.white & SQ_H1.bit()) != 0u64 {
-                    if (occ & 0x0000_0000_0000_0060u64) == 0u64
-                        && !is_square_attacked_occ(pos, SQ_F1, .Black, occ)
-                        && !is_square_attacked_occ(pos, SQ_G1, .Black, occ)
-                    {
-                        out.push(Move.castle(SQ_E1, SQ_G1, true))
+    let target_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if checkers == 0u64 {
+        if pos.castling.bits != 0u8 {
+            match us {
+                .White => {
+                    if pos.castling.has_wk() && kidx == 4u64 && (pos.rooks & pos.white & 0x80u64) != 0u64 {
+                        if (occ & 0x60u64) == 0u64
+                            && (unsafe_pk & 0x60u64) == 0u64
+                            && !is_sq_attacked_no_pk(5u64, occ, their_knights, ortho_sliders, diag_sliders)
+                            && !is_sq_attacked_no_pk(6u64, occ, their_knights, ortho_sliders, diag_sliders)
+                        {
+                            out.push(Move.castle(SQ_E1, SQ_G1, true))
+                        }
                     }
-                }
-                if pos.castling.has_wq() && king_sq == SQ_E1 && (pos.rooks & pos.white & SQ_A1.bit()) != 0u64 {
-                    if (occ & 0x0000_0000_0000_000Eu64) == 0u64
-                        && !is_square_attacked_occ(pos, SQ_D1, .Black, occ)
-                        && !is_square_attacked_occ(pos, SQ_C1, .Black, occ)
-                    {
-                        out.push(Move.castle(SQ_E1, SQ_C1, false))
+                    if pos.castling.has_wq() && kidx == 4u64 && (pos.rooks & pos.white & 0x01u64) != 0u64 {
+                        if (occ & 0x0Eu64) == 0u64
+                            && (unsafe_pk & 0x0Cu64) == 0u64
+                            && !is_sq_attacked_no_pk(3u64, occ, their_knights, ortho_sliders, diag_sliders)
+                            && !is_sq_attacked_no_pk(2u64, occ, their_knights, ortho_sliders, diag_sliders)
+                        {
+                            out.push(Move.castle(SQ_E1, SQ_C1, false))
+                        }
                     }
-                }
-            },
-            .Black => {
-                if pos.castling.has_bk() && king_sq == SQ_E8 && (pos.rooks & pos.black & SQ_H8.bit()) != 0u64 {
-                    if (occ & 0x6000_0000_0000_0000u64) == 0u64
-                        && !is_square_attacked_occ(pos, SQ_F8, .White, occ)
-                        && !is_square_attacked_occ(pos, SQ_G8, .White, occ)
-                    {
-                        out.push(Move.castle(SQ_E8, SQ_G8, true))
+                },
+                .Black => {
+                    if pos.castling.has_bk() && kidx == 60u64 && (pos.rooks & pos.black & 0x8000_0000_0000_0000u64) != 0u64 {
+                        if (occ & 0x6000_0000_0000_0000u64) == 0u64
+                            && (unsafe_pk & 0x6000_0000_0000_0000u64) == 0u64
+                            && !is_sq_attacked_no_pk(61u64, occ, their_knights, ortho_sliders, diag_sliders)
+                            && !is_sq_attacked_no_pk(62u64, occ, their_knights, ortho_sliders, diag_sliders)
+                        {
+                            out.push(Move.castle(SQ_E8, SQ_G8, true))
+                        }
                     }
-                }
-                if pos.castling.has_bq() && king_sq == SQ_E8 && (pos.rooks & pos.black & SQ_A8.bit()) != 0u64 {
-                    if (occ & 0x0E00_0000_0000_0000u64) == 0u64
-                        && !is_square_attacked_occ(pos, SQ_D8, .White, occ)
-                        && !is_square_attacked_occ(pos, SQ_C8, .White, occ)
-                    {
-                        out.push(Move.castle(SQ_E8, SQ_C8, false))
+                    if pos.castling.has_bq() && kidx == 60u64 && (pos.rooks & pos.black & 0x0100_0000_0000_0000u64) != 0u64 {
+                        if (occ & 0x0E00_0000_0000_0000u64) == 0u64
+                            && (unsafe_pk & 0x0C00_0000_0000_0000u64) == 0u64
+                            && !is_sq_attacked_no_pk(59u64, occ, their_knights, ortho_sliders, diag_sliders)
+                            && !is_sq_attacked_no_pk(58u64, occ, their_knights, ortho_sliders, diag_sliders)
+                        {
+                            out.push(Move.castle(SQ_E8, SQ_C8, false))
+                        }
                     }
-                }
-            },
+                },
+            }
         }
-    }
-
-    // 4. Target mask for non-king moves: if in single check, must capture checker or block ray
-    let target_mask: u64 = if num_checkers == 1u64 {
-        let checker_sq: Square = sq_unchecked(checkers.trailing_zeros().to_u8())
-        checkers | between_squares(king_sq, checker_sq)
     } else {
-        0xFFFF_FFFF_FFFF_FFFFu64
+        target_mask = checkers | between_raw(kidx, checkers.trailing_zeros() & 63u64)
     }
 
-    // 5. Compute bitboard of our pieces absolutely pinned to king_sq
-    let ortho_sliders: u64 = (pos.rooks | pos.queens) & them_bb
-    let diag_sliders: u64 = (pos.bishops | pos.queens) & them_bb
+    // 4. Compute bitboard of our pieces absolutely pinned to king_sq (reusing direct_r / direct_b!)
     let pinned: u64 = 0u64
-    if ortho_sliders != 0u64 {
-        let direct_r: u64 = rook_attacks(king_sq, occ)
+    if has_ortho_cand {
         let blockers_r: u64 = direct_r & us_bb
         if blockers_r != 0u64 {
-            let pinners_r: u64 = (rook_attacks(king_sq, occ ^ blockers_r) ^ direct_r) & ortho_sliders
-            let rem_pr: u64 = pinners_r
+            let rem_pr: u64 = (rook_attacks_raw(kidx, occ ^ blockers_r) ^ direct_r) & ortho_sliders
             while rem_pr != 0u64 {
-                let psq: Square = sq_unchecked(rem_pr.trailing_zeros().to_u8())
-                pinned = pinned | (between_squares(king_sq, psq) & blockers_r)
-                rem_pr = rem_pr.clear_lowest()
+                pinned = pinned | (between_raw(kidx, rem_pr.trailing_zeros() & 63u64) & blockers_r)
+                rem_pr = rem_pr & (rem_pr - 1u64)
             }
         }
     }
-    if diag_sliders != 0u64 {
-        let direct_b: u64 = bishop_attacks(king_sq, occ)
+    if has_diag_cand {
         let blockers_b: u64 = direct_b & us_bb
         if blockers_b != 0u64 {
-            let pinners_b: u64 = (bishop_attacks(king_sq, occ ^ blockers_b) ^ direct_b) & diag_sliders
-            let rem_pb: u64 = pinners_b
+            let rem_pb: u64 = (bishop_attacks_raw(kidx, occ ^ blockers_b) ^ direct_b) & diag_sliders
             while rem_pb != 0u64 {
-                let psq: Square = sq_unchecked(rem_pb.trailing_zeros().to_u8())
-                pinned = pinned | (between_squares(king_sq, psq) & blockers_b)
-                rem_pb = rem_pb.clear_lowest()
+                pinned = pinned | (between_raw(kidx, rem_pb.trailing_zeros() & 63u64) & blockers_b)
+                rem_pb = rem_pb & (rem_pb - 1u64)
             }
         }
     }
 
-    // 6. Pawns (single pushes, double pushes, captures, promotions, en passant)
+    // 5. Pawns (single pushes, double pushes, captures, promotions, en passant)
     let our_pawns: u64 = pos.pawns & us_bb
     let empty_bb: u64 = ~occ
     match us {
         .White => {
             let rem_p: u64 = our_pawns
             while rem_p != 0u64 {
-                let from_raw: u8 = rem_p.trailing_zeros().to_u8()
+                let from_idx: u64 = rem_p.trailing_zeros() & 63u64
+                let from_raw: u8 = from_idx.to_u8()
                 let from_sq: Square = sq_unchecked(from_raw)
-                let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
-                let rank: u8 = from_raw >> 3u8
+                let pin_l: u64 = if (pinned & (1u64 << from_idx)) != 0u64 {
+                    line_mask_raw(kidx, from_idx)
+                } else {
+                    0xFFFF_FFFF_FFFF_FFFFu64
+                }
+                let allowed: u64 = target_mask & pin_l
 
-                // Single push (north = +8)
                 let to_raw: u8 = from_raw + 8u8
                 let to_sq: Square = sq_unchecked(to_raw)
-                let to_bit: u64 = to_sq.bit()
+                let to_bit: u64 = 1u64 << (from_idx + 8u64)
                 if (empty_bb & to_bit) != 0u64 {
-                    if (target_mask & to_bit) != 0u64 && (!is_pinned || aligned_squares(king_sq, from_sq, to_sq)) {
-                        if rank == 6u8 {
+                    if (allowed & to_bit) != 0u64 {
+                        if from_raw >= 48u8 {
                             push_promotions(mut out, from_sq, to_sq)
                         } else {
                             out.push(Move.normal(from_sq, to_sq))
                         }
                     }
-                    // Double push from rank 2 (index 1)
-                    if rank == 1u8 {
-                        let to2_sq: Square = sq_unchecked(from_raw + 16u8)
-                        let to2_bit: u64 = to2_sq.bit()
-                        if (empty_bb & to2_bit) != 0u64 && (target_mask & to2_bit) != 0u64
-                            && (!is_pinned || aligned_squares(king_sq, from_sq, to2_sq))
-                        {
-                            out.push(Move.double_push(from_sq, to2_sq))
+                    if from_raw < 16u8 {
+                        let to2_bit: u64 = 1u64 << (from_idx + 16u64)
+                        if (empty_bb & allowed & to2_bit) != 0u64 {
+                            out.push(Move.double_push(from_sq, sq_unchecked(from_raw + 16u8)))
                         }
                     }
                 }
 
-                // Captures (including capture-promotions)
-                let caps: u64 = WHITE_PAWN_ATTACKS[from_raw.to_u64()] & them_bb & target_mask
-                let rem_c: u64 = caps
+                let rem_c: u64 = WHITE_PAWN_ATTACKS[from_idx] & them_bb & allowed
                 while rem_c != 0u64 {
                     let cap_sq: Square = sq_unchecked(rem_c.trailing_zeros().to_u8())
-                    if !is_pinned || aligned_squares(king_sq, from_sq, cap_sq) {
-                        if rank == 6u8 {
-                            push_promotions(mut out, from_sq, cap_sq)
-                        } else {
-                            out.push(Move.normal(from_sq, cap_sq))
-                        }
+                    if from_raw >= 48u8 {
+                        push_promotions(mut out, from_sq, cap_sq)
+                    } else {
+                        out.push(Move.normal(from_sq, cap_sq))
                     }
-                    rem_c = rem_c.clear_lowest()
+                    rem_c = rem_c & (rem_c - 1u64)
                 }
-
-                rem_p = rem_p.clear_lowest()
+                rem_p = rem_p & (rem_p - 1u64)
             }
 
-            // White en passant captures (target on rank 6 -> captured black pawn on ep - 8)
             if pos.ep_square is .Some(ep_sq) {
                 let cap_sq: Square = sq_unchecked(ep_sq.raw - 8u8)
-                let ep_sources: u64 = BLACK_PAWN_ATTACKS[ep_sq.raw.to_u64()] & our_pawns
-                let rem_ep: u64 = ep_sources
+                let rem_ep: u64 = BLACK_PAWN_ATTACKS[ep_sq.raw.to_u64() & 63u64] & our_pawns
                 while rem_ep != 0u64 {
                     let from_sq: Square = sq_unchecked(rem_ep.trailing_zeros().to_u8())
                     if is_ep_legal(pos, king_sq, .White, .Black, occ, from_sq, ep_sq, cap_sq) {
                         out.push(Move.en_passant(from_sq, ep_sq))
                     }
-                    rem_ep = rem_ep.clear_lowest()
+                    rem_ep = rem_ep & (rem_ep - 1u64)
                 }
             }
         },
         .Black => {
             let rem_p: u64 = our_pawns
             while rem_p != 0u64 {
-                let from_raw: u8 = rem_p.trailing_zeros().to_u8()
+                let from_idx: u64 = rem_p.trailing_zeros() & 63u64
+                let from_raw: u8 = from_idx.to_u8()
                 let from_sq: Square = sq_unchecked(from_raw)
-                let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
-                let rank: u8 = from_raw >> 3u8
+                let pin_l: u64 = if (pinned & (1u64 << from_idx)) != 0u64 {
+                    line_mask_raw(kidx, from_idx)
+                } else {
+                    0xFFFF_FFFF_FFFF_FFFFu64
+                }
+                let allowed: u64 = target_mask & pin_l
 
-                // Single push (south = -8)
                 let to_raw: u8 = from_raw - 8u8
                 let to_sq: Square = sq_unchecked(to_raw)
-                let to_bit: u64 = to_sq.bit()
+                let to_bit: u64 = 1u64 << (from_idx - 8u64)
                 if (empty_bb & to_bit) != 0u64 {
-                    if (target_mask & to_bit) != 0u64 && (!is_pinned || aligned_squares(king_sq, from_sq, to_sq)) {
-                        if rank == 1u8 {
+                    if (allowed & to_bit) != 0u64 {
+                        if from_raw < 16u8 {
                             push_promotions(mut out, from_sq, to_sq)
                         } else {
                             out.push(Move.normal(from_sq, to_sq))
                         }
                     }
-                    // Double push from rank 7 (index 6)
-                    if rank == 6u8 {
-                        let to2_sq: Square = sq_unchecked(from_raw - 16u8)
-                        let to2_bit: u64 = to2_sq.bit()
-                        if (empty_bb & to2_bit) != 0u64 && (target_mask & to2_bit) != 0u64
-                            && (!is_pinned || aligned_squares(king_sq, from_sq, to2_sq))
-                        {
-                            out.push(Move.double_push(from_sq, to2_sq))
+                    if from_raw >= 48u8 {
+                        let to2_bit: u64 = 1u64 << (from_idx - 16u64)
+                        if (empty_bb & allowed & to2_bit) != 0u64 {
+                            out.push(Move.double_push(from_sq, sq_unchecked(from_raw - 16u8)))
                         }
                     }
                 }
 
-                // Captures (including capture-promotions)
-                let caps: u64 = BLACK_PAWN_ATTACKS[from_raw.to_u64()] & them_bb & target_mask
-                let rem_c: u64 = caps
+                let rem_c: u64 = BLACK_PAWN_ATTACKS[from_idx] & them_bb & allowed
                 while rem_c != 0u64 {
                     let cap_sq: Square = sq_unchecked(rem_c.trailing_zeros().to_u8())
-                    if !is_pinned || aligned_squares(king_sq, from_sq, cap_sq) {
-                        if rank == 1u8 {
-                            push_promotions(mut out, from_sq, cap_sq)
-                        } else {
-                            out.push(Move.normal(from_sq, cap_sq))
-                        }
+                    if from_raw < 16u8 {
+                        push_promotions(mut out, from_sq, cap_sq)
+                    } else {
+                        out.push(Move.normal(from_sq, cap_sq))
                     }
-                    rem_c = rem_c.clear_lowest()
+                    rem_c = rem_c & (rem_c - 1u64)
                 }
-
-                rem_p = rem_p.clear_lowest()
+                rem_p = rem_p & (rem_p - 1u64)
             }
 
-            // Black en passant captures (target on rank 3 -> captured white pawn on ep + 8)
             if pos.ep_square is .Some(ep_sq) {
                 let cap_sq: Square = sq_unchecked(ep_sq.raw + 8u8)
-                let ep_sources: u64 = WHITE_PAWN_ATTACKS[ep_sq.raw.to_u64()] & our_pawns
-                let rem_ep: u64 = ep_sources
+                let rem_ep: u64 = WHITE_PAWN_ATTACKS[ep_sq.raw.to_u64() & 63u64] & our_pawns
                 while rem_ep != 0u64 {
                     let from_sq: Square = sq_unchecked(rem_ep.trailing_zeros().to_u8())
                     if is_ep_legal(pos, king_sq, .Black, .White, occ, from_sq, ep_sq, cap_sq) {
                         out.push(Move.en_passant(from_sq, ep_sq))
                     }
-                    rem_ep = rem_ep.clear_lowest()
+                    rem_ep = rem_ep & (rem_ep - 1u64)
                 }
             }
         },
     }
 
-    // 7. Knights (a pinned knight can NEVER legally move)
+    // 6. Knights (a pinned knight can NEVER legally move)
     let legal_dests: u64 = (~us_bb) & target_mask
     let rem_n: u64 = pos.knights & us_bb & ~pinned
     while rem_n != 0u64 {
-        let from_raw: u8 = rem_n.trailing_zeros().to_u8()
-        let from_sq: Square = sq_unchecked(from_raw)
-        let att: u64 = KNIGHT_ATTACKS[from_raw.to_u64()] & legal_dests
-        let rem_t: u64 = att
+        let from_idx: u64 = rem_n.trailing_zeros() & 63u64
+        let from_sq: Square = sq_unchecked(from_idx.to_u8())
+        let rem_t: u64 = KNIGHT_ATTACKS[from_idx] & legal_dests
         while rem_t != 0u64 {
             out.push(Move.normal(from_sq, sq_unchecked(rem_t.trailing_zeros().to_u8())))
-            rem_t = rem_t.clear_lowest()
+            rem_t = rem_t & (rem_t - 1u64)
         }
-        rem_n = rem_n.clear_lowest()
+        rem_n = rem_n & (rem_n - 1u64)
     }
 
-    // 8. Bishops + Queens (diagonal moves)
-    let rem_b: u64 = (pos.bishops | pos.queens) & us_bb
-    while rem_b != 0u64 {
-        let from_sq: Square = sq_unchecked(rem_b.trailing_zeros().to_u8())
-        let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
-        let att: u64 = bishop_attacks(from_sq, occ) & legal_dests
-        let rem_t: u64 = att
+    // 7. Bishops + Queens (diagonal moves)
+    let diag_us: u64 = (pos.bishops | pos.queens) & us_bb
+    let rem_bu: u64 = diag_us & ~pinned
+    while rem_bu != 0u64 {
+        let from_idx: u64 = rem_bu.trailing_zeros() & 63u64
+        let from_sq: Square = sq_unchecked(from_idx.to_u8())
+        let rem_t: u64 = bishop_attacks_raw(from_idx, occ) & legal_dests
         while rem_t != 0u64 {
-            let to_sq: Square = sq_unchecked(rem_t.trailing_zeros().to_u8())
-            if !is_pinned || aligned_squares(king_sq, from_sq, to_sq) {
-                out.push(Move.normal(from_sq, to_sq))
-            }
-            rem_t = rem_t.clear_lowest()
+            out.push(Move.normal(from_sq, sq_unchecked(rem_t.trailing_zeros().to_u8())))
+            rem_t = rem_t & (rem_t - 1u64)
         }
-        rem_b = rem_b.clear_lowest()
+        rem_bu = rem_bu & (rem_bu - 1u64)
+    }
+    let rem_bp: u64 = diag_us & pinned
+    while rem_bp != 0u64 {
+        let from_idx: u64 = rem_bp.trailing_zeros() & 63u64
+        let from_sq: Square = sq_unchecked(from_idx.to_u8())
+        let rem_t: u64 = bishop_attacks_raw(from_idx, occ) & legal_dests & line_mask_raw(kidx, from_idx)
+        while rem_t != 0u64 {
+            out.push(Move.normal(from_sq, sq_unchecked(rem_t.trailing_zeros().to_u8())))
+            rem_t = rem_t & (rem_t - 1u64)
+        }
+        rem_bp = rem_bp & (rem_bp - 1u64)
     }
 
-    // 9. Rooks + Queens (orthogonal moves)
-    let rem_r: u64 = (pos.rooks | pos.queens) & us_bb
-    while rem_r != 0u64 {
-        let from_sq: Square = sq_unchecked(rem_r.trailing_zeros().to_u8())
-        let is_pinned: bool = (pinned & from_sq.bit()) != 0u64
-        let att: u64 = rook_attacks(from_sq, occ) & legal_dests
-        let rem_t: u64 = att
+    // 8. Rooks + Queens (orthogonal moves)
+    let ortho_us: u64 = (pos.rooks | pos.queens) & us_bb
+    let rem_ru: u64 = ortho_us & ~pinned
+    while rem_ru != 0u64 {
+        let from_idx: u64 = rem_ru.trailing_zeros() & 63u64
+        let from_sq: Square = sq_unchecked(from_idx.to_u8())
+        let rem_t: u64 = rook_attacks_raw(from_idx, occ) & legal_dests
         while rem_t != 0u64 {
-            let to_sq: Square = sq_unchecked(rem_t.trailing_zeros().to_u8())
-            if !is_pinned || aligned_squares(king_sq, from_sq, to_sq) {
-                out.push(Move.normal(from_sq, to_sq))
-            }
-            rem_t = rem_t.clear_lowest()
+            out.push(Move.normal(from_sq, sq_unchecked(rem_t.trailing_zeros().to_u8())))
+            rem_t = rem_t & (rem_t - 1u64)
         }
-        rem_r = rem_r.clear_lowest()
+        rem_ru = rem_ru & (rem_ru - 1u64)
+    }
+    let rem_rp: u64 = ortho_us & pinned
+    while rem_rp != 0u64 {
+        let from_idx: u64 = rem_rp.trailing_zeros() & 63u64
+        let from_sq: Square = sq_unchecked(from_idx.to_u8())
+        let rem_t: u64 = rook_attacks_raw(from_idx, occ) & legal_dests & line_mask_raw(kidx, from_idx)
+        while rem_t != 0u64 {
+            out.push(Move.normal(from_sq, sq_unchecked(rem_t.trailing_zeros().to_u8())))
+            rem_t = rem_t & (rem_t - 1u64)
+        }
+        rem_rp = rem_rp & (rem_rp - 1u64)
     }
 }
 
@@ -684,25 +696,1793 @@ pub fn game_status(pos: Position) -> GameStatus {
     .Playing
 }
 
+// --- Ultra-Fast Zero-Copy Color-Specialized Make/Unmake Perft Engine ---
+
+@derive(Copy)
+priv struct FastPos {
+    pawns: u64,
+    knights: u64,
+    bishops: u64,
+    rooks: u64,
+    queens: u64,
+    kings: u64,
+    white: u64,
+    black: u64,
+    castling: u8,
+    ep_raw: u8,
+}
+
+@inline(always)
+priv fn fast_pos_from_position(pos: Position) -> FastPos {
+    FastPos {
+        pawns: pos.pawns,
+        knights: pos.knights,
+        bishops: pos.bishops,
+        rooks: pos.rooks,
+        queens: pos.queens,
+        kings: pos.kings,
+        white: pos.white,
+        black: pos.black,
+        castling: pos.castling.bits,
+        ep_raw: match pos.ep_square {
+            .Some(sq) => sq.raw,
+            .None => 64u8,
+        },
+    }
+}
+
+/// Fast attack test excluding enemy pawns and enemy king (already pre-filtered).
+@inline(always)
+@overflow(wrap)
+priv fn is_sq_attacked_no_pk(
+    idx: u64,
+    occ: u64,
+    their_knights: u64,
+    ortho_sliders: u64,
+    diag_sliders: u64,
+) -> bool {
+    if (KNIGHT_ATTACKS[idx] & their_knights) != 0u64 { return true }
+    if (ROOK_EMPTY_MASK[idx] & ortho_sliders) != 0u64
+        && (rook_attacks_raw(idx, occ) & ortho_sliders) != 0u64
+    {
+        return true
+    }
+    if (BISHOP_EMPTY_MASK[idx] & diag_sliders) != 0u64
+        && (bishop_attacks_raw(idx, occ) & diag_sliders) != 0u64
+    {
+        return true
+    }
+    false
+}
+
+/// Exact White en passant legality check over `mut FastPos` (zero copy).
+@inline
+@overflow(wrap)
+priv fn is_ep_legal_white(
+    mut fp: FastPos,
+    kidx: u64,
+    occ: u64,
+    from_bit: u64,
+    ep_bit: u64,
+    cap_bit: u64,
+) -> bool {
+    let occ_after: u64 = (occ ^ from_bit ^ cap_bit) | ep_bit
+    let their_after: u64 = fp.black ^ cap_bit
+    if (WHITE_PAWN_ATTACKS[kidx] & fp.pawns & their_after) != 0u64 { return false }
+    if (KNIGHT_ATTACKS[kidx] & fp.knights & their_after) != 0u64 { return false }
+    let ortho: u64 = (fp.rooks | fp.queens) & their_after
+    if (ROOK_EMPTY_MASK[kidx] & ortho) != 0u64 && (rook_attacks_raw(kidx, occ_after) & ortho) != 0u64 {
+        return false
+    }
+    let diag: u64 = (fp.bishops | fp.queens) & their_after
+    if (BISHOP_EMPTY_MASK[kidx] & diag) != 0u64 && (bishop_attacks_raw(kidx, occ_after) & diag) != 0u64 {
+        return false
+    }
+    true
+}
+
+/// Exact Black en passant legality check over `mut FastPos` (zero copy).
+@inline
+@overflow(wrap)
+priv fn is_ep_legal_black(
+    mut fp: FastPos,
+    kidx: u64,
+    occ: u64,
+    from_bit: u64,
+    ep_bit: u64,
+    cap_bit: u64,
+) -> bool {
+    let occ_after: u64 = (occ ^ from_bit ^ cap_bit) | ep_bit
+    let their_after: u64 = fp.white ^ cap_bit
+    if (BLACK_PAWN_ATTACKS[kidx] & fp.pawns & their_after) != 0u64 { return false }
+    if (KNIGHT_ATTACKS[kidx] & fp.knights & their_after) != 0u64 { return false }
+    let ortho: u64 = (fp.rooks | fp.queens) & their_after
+    if (ROOK_EMPTY_MASK[kidx] & ortho) != 0u64 && (rook_attacks_raw(kidx, occ_after) & ortho) != 0u64 {
+        return false
+    }
+    let diag: u64 = (fp.bishops | fp.queens) & their_after
+    if (BISHOP_EMPTY_MASK[kidx] & diag) != 0u64 && (bishop_attacks_raw(kidx, occ_after) & diag) != 0u64 {
+        return false
+    }
+    true
+}
+
+/// Zero-copy White bulk legal move counter (`depth == 1` leaf node of Perft).
+/// Split `pinned_ortho`/`pinned_diag` enables 100% bitboard-parallel pawn counting (even pinned!).
+@overflow(wrap)
+priv fn perft_count_white(mut fp: FastPos) -> u64 {
+    let us_bb: u64 = fp.white
+    let them_bb: u64 = fp.black
+    let occ: u64 = us_bb | them_bb
+
+    let kidx: u64 = (fp.kings & us_bb).trailing_zeros()
+    let king_bit: u64 = 1u64 << kidx
+
+    let their_pawns: u64 = fp.pawns & them_bb
+    let their_knights: u64 = fp.knights & them_bb
+    let ortho_sliders: u64 = (fp.rooks | fp.queens) & them_bb
+    let diag_sliders: u64 = (fp.bishops | fp.queens) & them_bb
+
+    // 1. Checkers (reusing direct_r / direct_b for X-ray pin detection)
+    let checkers: u64 = (WHITE_PAWN_ATTACKS[kidx] & their_pawns) | (KNIGHT_ATTACKS[kidx] & their_knights)
+    let ortho_cand: u64 = ROOK_EMPTY_MASK[kidx] & ortho_sliders
+    let direct_r: u64 = 0u64
+    if ortho_cand != 0u64 {
+        direct_r = rook_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_r & ortho_cand)
+    }
+    let diag_cand: u64 = BISHOP_EMPTY_MASK[kidx] & diag_sliders
+    let direct_b: u64 = 0u64
+    if diag_cand != 0u64 {
+        direct_b = bishop_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_b & diag_cand)
+    }
+
+    // 2. Legal king moves (lazy enemy pawn/king attack masks)
+    let count: u64 = 0u64
+    let king_cands: u64 = KING_ATTACKS[kidx] & ~us_bb
+    if king_cands != 0u64 {
+        let their_pawn_att: u64 = ((their_pawns & ~FILE_A) >> 9u64) | ((their_pawns & ~FILE_H) >> 7u64)
+        let their_king_att: u64 = KING_ATTACKS[(fp.kings & them_bb).trailing_zeros()]
+        let rem_k: u64 = king_cands & ~(their_pawn_att | their_king_att)
+        if rem_k != 0u64 {
+            let occ_no_king: u64 = occ ^ king_bit
+            while rem_k != 0u64 {
+                let to_idx: u64 = rem_k.trailing_zeros()
+                if !is_sq_attacked_no_pk(to_idx, occ_no_king, their_knights, ortho_sliders, diag_sliders) {
+                    count = count + 1u64
+                }
+                rem_k = rem_k & (rem_k - 1u64)
+            }
+        }
+    }
+
+    // 3. Check handling & castling
+    let target_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if checkers != 0u64 {
+        if (checkers & (checkers - 1u64)) != 0u64 {
+            return count
+        }
+        if (checkers & ortho_cand) != 0u64 {
+            target_mask = checkers | between_ortho_raw(kidx, checkers.trailing_zeros())
+        } else if (checkers & diag_cand) != 0u64 {
+            target_mask = checkers | between_diag_raw(kidx, checkers.trailing_zeros())
+        } else {
+            target_mask = checkers
+        }
+    } else if (fp.castling & 3u8) != 0u8 {
+        let their_king: u64 = fp.kings & them_bb
+        if (fp.castling & CASTLE_WK) != 0u8
+            && kidx == 4u64
+            && (fp.rooks & us_bb & 0x80u64) != 0u64
+            && (occ & 0x60u64) == 0u64
+            && (their_pawns & 0x0000_0000_0000_F000u64) == 0u64
+            && (their_king & 0x0000_0000_0000_F0F0u64) == 0u64
+            && !is_sq_attacked_no_pk(5u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(6u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            count = count + 1u64
+        }
+        if (fp.castling & CASTLE_WQ) != 0u8
+            && kidx == 4u64
+            && (fp.rooks & us_bb & 0x01u64) != 0u64
+            && (occ & 0x0Eu64) == 0u64
+            && (their_pawns & 0x0000_0000_0000_1E00u64) == 0u64
+            && (their_king & 0x0000_0000_0000_1E1Eu64) == 0u64
+            && !is_sq_attacked_no_pk(3u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(2u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            count = count + 1u64
+        }
+    }
+
+    // 4. Split orthogonal & diagonal pins (zero-table ortho rays)
+    let pinned_ortho: u64 = 0u64
+    let xray_r: u64 = ortho_cand & ~direct_r
+    if xray_r != 0u64 {
+        let blockers_r: u64 = direct_r & us_bb
+        if blockers_r != 0u64 {
+            let rem_pr: u64 = rook_attacks_raw(kidx, occ ^ blockers_r) & xray_r
+            while rem_pr != 0u64 {
+                pinned_ortho = pinned_ortho | (between_ortho_raw(kidx, rem_pr.trailing_zeros()) & blockers_r)
+                rem_pr = rem_pr & (rem_pr - 1u64)
+            }
+        }
+    }
+    let pinned_diag: u64 = 0u64
+    let xray_b: u64 = diag_cand & ~direct_b
+    if xray_b != 0u64 {
+        let blockers_b: u64 = direct_b & us_bb
+        if blockers_b != 0u64 {
+            let rem_pb: u64 = bishop_attacks_raw(kidx, occ ^ blockers_b) & xray_b
+            while rem_pb != 0u64 {
+                pinned_diag = pinned_diag | (between_diag_raw(kidx, rem_pb.trailing_zeros()) & blockers_b)
+                rem_pb = rem_pb & (rem_pb - 1u64)
+            }
+        }
+    }
+    let pinned: u64 = pinned_ortho | pinned_diag
+
+    // 5. Pawns (100% bitboard-parallel for BOTH unpinned AND pinned pawns!)
+    let our_pawns: u64 = fp.pawns & us_bb
+    if our_pawns != 0u64 {
+        let empty_bb: u64 = ~occ
+        let push_p: u64 = our_pawns
+        let capl_p: u64 = our_pawns
+        let capr_p: u64 = our_pawns
+        if pinned != 0u64 {
+            let free_p: u64 = our_pawns & ~pinned
+            push_p = free_p | (our_pawns & pinned_ortho & (FILE_A << (kidx & 7u64)))
+            let pd: u64 = our_pawns & pinned_diag
+            capl_p = free_p | (pd & ANTI_MASK[kidx])
+            capr_p = free_p | (pd & DIAG_MASK[kidx])
+        }
+        let p1: u64 = (push_p << 8u64) & empty_bb
+        let p1_ok: u64 = p1 & target_mask
+        let p2: u64 = ((p1 & 0x0000_0000_00FF_0000u64) << 8u64) & empty_bb & target_mask
+        let cl: u64 = ((capl_p & ~FILE_A) << 7u64) & them_bb & target_mask
+        let cr: u64 = ((capr_p & ~FILE_H) << 9u64) & them_bb & target_mask
+        let p_union: u64 = p1_ok | p2 | cl
+        count = count + p_union.popcount() + cr.popcount()
+        if (our_pawns & RANK_7) != 0u64 {
+            let promos: u64 = ((p1_ok | cl) & RANK_8).popcount() + (cr & RANK_8).popcount()
+            count = count + promos + (promos << 1u64)
+        }
+        if fp.ep_raw < 64u8 {
+            let ep_idx: u64 = fp.ep_raw.to_u64()
+            let ep_bit: u64 = 1u64 << ep_idx
+            let cap_bit: u64 = 1u64 << (ep_idx - 8u64)
+            let rem_ep: u64 = BLACK_PAWN_ATTACKS[ep_idx] & our_pawns
+            while rem_ep != 0u64 {
+                let from_bit: u64 = rem_ep & (0u64 - rem_ep)
+                if is_ep_legal_white(mut fp, kidx, occ, from_bit, ep_bit, cap_bit) {
+                    count = count + 1u64
+                }
+                rem_ep = rem_ep & (rem_ep - 1u64)
+            }
+        }
+    }
+
+    // 6. Knights, Bishops+Queens (diag), Rooks+Queens (ortho) via direct popcount
+    let legal_dests: u64 = (~us_bb) & target_mask
+    let rem_n: u64 = fp.knights & us_bb & ~pinned
+    while rem_n != 0u64 {
+        count = count + (KNIGHT_ATTACKS[rem_n.trailing_zeros()] & legal_dests).popcount()
+        rem_n = rem_n & (rem_n - 1u64)
+    }
+
+    let diag_us: u64 = (fp.bishops | fp.queens) & us_bb
+    let ortho_us: u64 = (fp.rooks | fp.queens) & us_bb
+    if pinned == 0u64 {
+        let rem_b: u64 = diag_us
+        while rem_b != 0u64 {
+            count = count + (bishop_attacks_raw(rem_b.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_b = rem_b & (rem_b - 1u64)
+        }
+        let rem_r: u64 = ortho_us
+        while rem_r != 0u64 {
+            count = count + (rook_attacks_raw(rem_r.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_r = rem_r & (rem_r - 1u64)
+        }
+    } else {
+        let rem_bu: u64 = diag_us & ~pinned
+        while rem_bu != 0u64 {
+            count = count + (bishop_attacks_raw(rem_bu.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_bu = rem_bu & (rem_bu - 1u64)
+        }
+        let rem_bp: u64 = diag_us & pinned_diag
+        while rem_bp != 0u64 {
+            let sq: u64 = rem_bp.trailing_zeros()
+            count = count + (bishop_attacks_raw(sq, occ) & legal_dests & line_diag_raw(kidx, sq)).popcount()
+            rem_bp = rem_bp & (rem_bp - 1u64)
+        }
+        let rem_ru: u64 = ortho_us & ~pinned
+        while rem_ru != 0u64 {
+            count = count + (rook_attacks_raw(rem_ru.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_ru = rem_ru & (rem_ru - 1u64)
+        }
+        let rem_rp: u64 = ortho_us & pinned_ortho
+        while rem_rp != 0u64 {
+            let sq: u64 = rem_rp.trailing_zeros()
+            count = count + (rook_attacks_raw(sq, occ) & legal_dests & line_ortho_raw(kidx, sq)).popcount()
+            rem_rp = rem_rp & (rem_rp - 1u64)
+        }
+    }
+
+    count
+}
+
+/// Zero-copy Black bulk legal move counter (`depth == 1` leaf node of Perft).
+@overflow(wrap)
+priv fn perft_count_black(mut fp: FastPos) -> u64 {
+    let us_bb: u64 = fp.black
+    let them_bb: u64 = fp.white
+    let occ: u64 = us_bb | them_bb
+
+    let kidx: u64 = (fp.kings & us_bb).trailing_zeros()
+    let king_bit: u64 = 1u64 << kidx
+
+    let their_pawns: u64 = fp.pawns & them_bb
+    let their_knights: u64 = fp.knights & them_bb
+    let ortho_sliders: u64 = (fp.rooks | fp.queens) & them_bb
+    let diag_sliders: u64 = (fp.bishops | fp.queens) & them_bb
+
+    // 1. Checkers
+    let checkers: u64 = (BLACK_PAWN_ATTACKS[kidx] & their_pawns) | (KNIGHT_ATTACKS[kidx] & their_knights)
+    let ortho_cand: u64 = ROOK_EMPTY_MASK[kidx] & ortho_sliders
+    let direct_r: u64 = 0u64
+    if ortho_cand != 0u64 {
+        direct_r = rook_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_r & ortho_cand)
+    }
+    let diag_cand: u64 = BISHOP_EMPTY_MASK[kidx] & diag_sliders
+    let direct_b: u64 = 0u64
+    if diag_cand != 0u64 {
+        direct_b = bishop_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_b & diag_cand)
+    }
+
+    // 2. Legal king moves
+    let count: u64 = 0u64
+    let king_cands: u64 = KING_ATTACKS[kidx] & ~us_bb
+    if king_cands != 0u64 {
+        let their_pawn_att: u64 = ((their_pawns & ~FILE_A) << 7u64) | ((their_pawns & ~FILE_H) << 9u64)
+        let their_king_att: u64 = KING_ATTACKS[(fp.kings & them_bb).trailing_zeros()]
+        let rem_k: u64 = king_cands & ~(their_pawn_att | their_king_att)
+        if rem_k != 0u64 {
+            let occ_no_king: u64 = occ ^ king_bit
+            while rem_k != 0u64 {
+                let to_idx: u64 = rem_k.trailing_zeros()
+                if !is_sq_attacked_no_pk(to_idx, occ_no_king, their_knights, ortho_sliders, diag_sliders) {
+                    count = count + 1u64
+                }
+                rem_k = rem_k & (rem_k - 1u64)
+            }
+        }
+    }
+
+    // 3. Check handling & castling
+    let target_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if checkers != 0u64 {
+        if (checkers & (checkers - 1u64)) != 0u64 {
+            return count
+        }
+        if (checkers & ortho_cand) != 0u64 {
+            target_mask = checkers | between_ortho_raw(kidx, checkers.trailing_zeros())
+        } else if (checkers & diag_cand) != 0u64 {
+            target_mask = checkers | between_diag_raw(kidx, checkers.trailing_zeros())
+        } else {
+            target_mask = checkers
+        }
+    } else if (fp.castling & 12u8) != 0u8 {
+        let their_king: u64 = fp.kings & them_bb
+        if (fp.castling & CASTLE_BK) != 0u8
+            && kidx == 60u64
+            && (fp.rooks & us_bb & 0x8000_0000_0000_0000u64) != 0u64
+            && (occ & 0x6000_0000_0000_0000u64) == 0u64
+            && (their_pawns & 0x00F0_0000_0000_0000u64) == 0u64
+            && (their_king & 0xF0F0_0000_0000_0000u64) == 0u64
+            && !is_sq_attacked_no_pk(61u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(62u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            count = count + 1u64
+        }
+        if (fp.castling & CASTLE_BQ) != 0u8
+            && kidx == 60u64
+            && (fp.rooks & us_bb & 0x0100_0000_0000_0000u64) != 0u64
+            && (occ & 0x0E00_0000_0000_0000u64) == 0u64
+            && (their_pawns & 0x001E_0000_0000_0000u64) == 0u64
+            && (their_king & 0x1E1E_0000_0000_0000u64) == 0u64
+            && !is_sq_attacked_no_pk(59u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(58u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            count = count + 1u64
+        }
+    }
+
+    // 4. Split orthogonal & diagonal pins
+    let pinned_ortho: u64 = 0u64
+    let xray_r: u64 = ortho_cand & ~direct_r
+    if xray_r != 0u64 {
+        let blockers_r: u64 = direct_r & us_bb
+        if blockers_r != 0u64 {
+            let rem_pr: u64 = rook_attacks_raw(kidx, occ ^ blockers_r) & xray_r
+            while rem_pr != 0u64 {
+                pinned_ortho = pinned_ortho | (between_ortho_raw(kidx, rem_pr.trailing_zeros()) & blockers_r)
+                rem_pr = rem_pr & (rem_pr - 1u64)
+            }
+        }
+    }
+    let pinned_diag: u64 = 0u64
+    let xray_b: u64 = diag_cand & ~direct_b
+    if xray_b != 0u64 {
+        let blockers_b: u64 = direct_b & us_bb
+        if blockers_b != 0u64 {
+            let rem_pb: u64 = bishop_attacks_raw(kidx, occ ^ blockers_b) & xray_b
+            while rem_pb != 0u64 {
+                pinned_diag = pinned_diag | (between_diag_raw(kidx, rem_pb.trailing_zeros()) & blockers_b)
+                rem_pb = rem_pb & (rem_pb - 1u64)
+            }
+        }
+    }
+    let pinned: u64 = pinned_ortho | pinned_diag
+
+    // 5. Pawns (100% bitboard-parallel for BOTH unpinned AND pinned pawns!)
+    let our_pawns: u64 = fp.pawns & us_bb
+    if our_pawns != 0u64 {
+        let empty_bb: u64 = ~occ
+        let push_p: u64 = our_pawns
+        let capl_p: u64 = our_pawns
+        let capr_p: u64 = our_pawns
+        if pinned != 0u64 {
+            let free_p: u64 = our_pawns & ~pinned
+            push_p = free_p | (our_pawns & pinned_ortho & (FILE_A << (kidx & 7u64)))
+            let pd: u64 = our_pawns & pinned_diag
+            capl_p = free_p | (pd & DIAG_MASK[kidx])
+            capr_p = free_p | (pd & ANTI_MASK[kidx])
+        }
+        let p1: u64 = (push_p >> 8u64) & empty_bb
+        let p1_ok: u64 = p1 & target_mask
+        let p2: u64 = ((p1 & 0x0000_FF00_0000_0000u64) >> 8u64) & empty_bb & target_mask
+        let cl: u64 = ((capl_p & ~FILE_A) >> 9u64) & them_bb & target_mask
+        let cr: u64 = ((capr_p & ~FILE_H) >> 7u64) & them_bb & target_mask
+        let p_union: u64 = p1_ok | p2 | cl
+        count = count + p_union.popcount() + cr.popcount()
+        if (our_pawns & RANK_2) != 0u64 {
+            let promos: u64 = ((p1_ok | cl) & RANK_1).popcount() + (cr & RANK_1).popcount()
+            count = count + promos + (promos << 1u64)
+        }
+        if fp.ep_raw < 64u8 {
+            let ep_idx: u64 = fp.ep_raw.to_u64()
+            let ep_bit: u64 = 1u64 << ep_idx
+            let cap_bit: u64 = 1u64 << (ep_idx + 8u64)
+            let rem_ep: u64 = WHITE_PAWN_ATTACKS[ep_idx] & our_pawns
+            while rem_ep != 0u64 {
+                let from_bit: u64 = rem_ep & (0u64 - rem_ep)
+                if is_ep_legal_black(mut fp, kidx, occ, from_bit, ep_bit, cap_bit) {
+                    count = count + 1u64
+                }
+                rem_ep = rem_ep & (rem_ep - 1u64)
+            }
+        }
+    }
+
+    // 6. Knights, Bishops+Queens (diag), Rooks+Queens (ortho)
+    let legal_dests: u64 = (~us_bb) & target_mask
+    let rem_n: u64 = fp.knights & us_bb & ~pinned
+    while rem_n != 0u64 {
+        count = count + (KNIGHT_ATTACKS[rem_n.trailing_zeros()] & legal_dests).popcount()
+        rem_n = rem_n & (rem_n - 1u64)
+    }
+
+    let diag_us: u64 = (fp.bishops | fp.queens) & us_bb
+    let ortho_us: u64 = (fp.rooks | fp.queens) & us_bb
+    if pinned == 0u64 {
+        let rem_b: u64 = diag_us
+        while rem_b != 0u64 {
+            count = count + (bishop_attacks_raw(rem_b.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_b = rem_b & (rem_b - 1u64)
+        }
+        let rem_r: u64 = ortho_us
+        while rem_r != 0u64 {
+            count = count + (rook_attacks_raw(rem_r.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_r = rem_r & (rem_r - 1u64)
+        }
+    } else {
+        let rem_bu: u64 = diag_us & ~pinned
+        while rem_bu != 0u64 {
+            count = count + (bishop_attacks_raw(rem_bu.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_bu = rem_bu & (rem_bu - 1u64)
+        }
+        let rem_bp: u64 = diag_us & pinned_diag
+        while rem_bp != 0u64 {
+            let sq: u64 = rem_bp.trailing_zeros()
+            count = count + (bishop_attacks_raw(sq, occ) & legal_dests & line_diag_raw(kidx, sq)).popcount()
+            rem_bp = rem_bp & (rem_bp - 1u64)
+        }
+        let rem_ru: u64 = ortho_us & ~pinned
+        while rem_ru != 0u64 {
+            count = count + (rook_attacks_raw(rem_ru.trailing_zeros(), occ) & legal_dests).popcount()
+            rem_ru = rem_ru & (rem_ru - 1u64)
+        }
+        let rem_rp: u64 = ortho_us & pinned_ortho
+        while rem_rp != 0u64 {
+            let sq: u64 = rem_rp.trailing_zeros()
+            count = count + (rook_attacks_raw(sq, occ) & legal_dests & line_ortho_raw(kidx, sq)).popcount()
+            rem_rp = rem_rp & (rem_rp - 1u64)
+        }
+    }
+
+    count
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn perft_step_black(mut fp: FastPos, depth: u64) -> u64 {
+    if depth == 2u64 {
+        perft_count_black(mut fp)
+    } else {
+        perft_recurse_black(mut fp, depth - 1u64)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn perft_step_white(mut fp: FastPos, depth: u64) -> u64 {
+    if depth == 2u64 {
+        perft_count_white(mut fp)
+    } else {
+        perft_recurse_white(mut fp, depth - 1u64)
+    }
+}
+
+/// In-place Make/Unmake for all 4 White promotions (`Q, R, B, N`).
+@inline
+@overflow(wrap)
+priv fn perft_promo_white(
+    mut fp: FastPos,
+    from_bit: u64,
+    to_bit: u64,
+    is_cap: bool,
+    saved_castle: u8,
+    depth: u64,
+) -> u64 {
+    let mv_mask: u64 = from_bit | to_bit
+    let cp: u64 = 0u64
+    let cn: u64 = 0u64
+    let cb: u64 = 0u64
+    let cr: u64 = 0u64
+    let cq: u64 = 0u64
+    let castle_changed: bool = false
+    if is_cap {
+        cp = fp.pawns & to_bit
+        cn = fp.knights & to_bit
+        cb = fp.bishops & to_bit
+        cr = fp.rooks & to_bit
+        cq = fp.queens & to_bit
+        fp.pawns = fp.pawns ^ cp
+        fp.knights = fp.knights ^ cn
+        fp.bishops = fp.bishops ^ cb
+        fp.rooks = fp.rooks ^ cr
+        fp.queens = fp.queens ^ cq
+        fp.black = fp.black ^ to_bit
+        if (saved_castle & 12u8) != 0u8 && (to_bit & 0x8100_0000_0000_0000u64) != 0u64 {
+            castle_changed = true
+            fp.castling = if to_bit == 0x0100_0000_0000_0000u64 { saved_castle & 7u8 } else { saved_castle & 11u8 }
+        }
+    }
+    fp.pawns = fp.pawns ^ from_bit
+    fp.white = fp.white ^ mv_mask
+
+    fp.queens = fp.queens | to_bit
+    let total: u64 = perft_step_black(mut fp, depth)
+    fp.queens = fp.queens ^ to_bit
+
+    fp.rooks = fp.rooks | to_bit
+    total = total + perft_step_black(mut fp, depth)
+    fp.rooks = fp.rooks ^ to_bit
+
+    fp.bishops = fp.bishops | to_bit
+    total = total + perft_step_black(mut fp, depth)
+    fp.bishops = fp.bishops ^ to_bit
+
+    fp.knights = fp.knights | to_bit
+    total = total + perft_step_black(mut fp, depth)
+    fp.knights = fp.knights ^ to_bit
+
+    fp.pawns = fp.pawns ^ from_bit
+    fp.white = fp.white ^ mv_mask
+    if is_cap {
+        fp.pawns = fp.pawns ^ cp
+        fp.knights = fp.knights ^ cn
+        fp.bishops = fp.bishops ^ cb
+        fp.rooks = fp.rooks ^ cr
+        fp.queens = fp.queens ^ cq
+        fp.black = fp.black ^ to_bit
+        if castle_changed { fp.castling = saved_castle }
+    }
+    total
+}
+
+/// In-place Make/Unmake for all 4 Black promotions (`q, r, b, n`).
+@inline
+@overflow(wrap)
+priv fn perft_promo_black(
+    mut fp: FastPos,
+    from_bit: u64,
+    to_bit: u64,
+    is_cap: bool,
+    saved_castle: u8,
+    depth: u64,
+) -> u64 {
+    let mv_mask: u64 = from_bit | to_bit
+    let cp: u64 = 0u64
+    let cn: u64 = 0u64
+    let cb: u64 = 0u64
+    let cr: u64 = 0u64
+    let cq: u64 = 0u64
+    let castle_changed: bool = false
+    if is_cap {
+        cp = fp.pawns & to_bit
+        cn = fp.knights & to_bit
+        cb = fp.bishops & to_bit
+        cr = fp.rooks & to_bit
+        cq = fp.queens & to_bit
+        fp.pawns = fp.pawns ^ cp
+        fp.knights = fp.knights ^ cn
+        fp.bishops = fp.bishops ^ cb
+        fp.rooks = fp.rooks ^ cr
+        fp.queens = fp.queens ^ cq
+        fp.white = fp.white ^ to_bit
+        if (saved_castle & 3u8) != 0u8 && (to_bit & 0x81u64) != 0u64 {
+            castle_changed = true
+            fp.castling = if to_bit == 0x01u64 { saved_castle & 13u8 } else { saved_castle & 14u8 }
+        }
+    }
+    fp.pawns = fp.pawns ^ from_bit
+    fp.black = fp.black ^ mv_mask
+
+    fp.queens = fp.queens | to_bit
+    let total: u64 = perft_step_white(mut fp, depth)
+    fp.queens = fp.queens ^ to_bit
+
+    fp.rooks = fp.rooks | to_bit
+    total = total + perft_step_white(mut fp, depth)
+    fp.rooks = fp.rooks ^ to_bit
+
+    fp.bishops = fp.bishops | to_bit
+    total = total + perft_step_white(mut fp, depth)
+    fp.bishops = fp.bishops ^ to_bit
+
+    fp.knights = fp.knights | to_bit
+    total = total + perft_step_white(mut fp, depth)
+    fp.knights = fp.knights ^ to_bit
+
+    fp.pawns = fp.pawns ^ from_bit
+    fp.black = fp.black ^ mv_mask
+    if is_cap {
+        fp.pawns = fp.pawns ^ cp
+        fp.knights = fp.knights ^ cn
+        fp.bishops = fp.bishops ^ cb
+        fp.rooks = fp.rooks ^ cr
+        fp.queens = fp.queens ^ cq
+        fp.white = fp.white ^ to_bit
+        if castle_changed { fp.castling = saved_castle }
+    }
+    total
+}
+
+/// Zero-copy White Make/Unmake recursive Perft for `depth >= 2`.
+@overflow(wrap)
+priv fn perft_recurse_white(mut fp: FastPos, depth: u64) -> u64 {
+    let us_bb: u64 = fp.white
+    let them_bb: u64 = fp.black
+    let occ: u64 = us_bb | them_bb
+    let empty_bb: u64 = ~occ
+
+    let kidx: u64 = (fp.kings & us_bb).trailing_zeros()
+    let king_bit: u64 = 1u64 << kidx
+
+    let their_pawns: u64 = fp.pawns & them_bb
+    let their_knights: u64 = fp.knights & them_bb
+    let ortho_sliders: u64 = (fp.rooks | fp.queens) & them_bb
+    let diag_sliders: u64 = (fp.bishops | fp.queens) & them_bb
+
+    let checkers: u64 = (WHITE_PAWN_ATTACKS[kidx] & their_pawns) | (KNIGHT_ATTACKS[kidx] & their_knights)
+    let ortho_cand: u64 = ROOK_EMPTY_MASK[kidx] & ortho_sliders
+    let direct_r: u64 = 0u64
+    if ortho_cand != 0u64 {
+        direct_r = rook_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_r & ortho_cand)
+    }
+    let diag_cand: u64 = BISHOP_EMPTY_MASK[kidx] & diag_sliders
+    let direct_b: u64 = 0u64
+    if diag_cand != 0u64 {
+        direct_b = bishop_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_b & diag_cand)
+    }
+
+    let saved_ep: u8 = fp.ep_raw
+    let saved_castle: u8 = fp.castling
+    let has_them_castle: bool = (saved_castle & 12u8) != 0u8
+    fp.ep_raw = 64u8
+
+    let total: u64 = 0u64
+
+    // 1. King moves
+    let king_cands: u64 = KING_ATTACKS[kidx] & ~us_bb
+    if king_cands != 0u64 {
+        let their_pawn_att: u64 = ((their_pawns & ~FILE_A) >> 9u64) | ((their_pawns & ~FILE_H) >> 7u64)
+        let their_king_att: u64 = KING_ATTACKS[(fp.kings & them_bb).trailing_zeros()]
+        let rem_k: u64 = king_cands & ~(their_pawn_att | their_king_att)
+        if rem_k != 0u64 {
+            let occ_no_king: u64 = occ ^ king_bit
+            let k_castle: u8 = saved_castle & 12u8
+            fp.castling = k_castle
+            while rem_k != 0u64 {
+                let to_idx: u64 = rem_k.trailing_zeros()
+                if !is_sq_attacked_no_pk(to_idx, occ_no_king, their_knights, ortho_sliders, diag_sliders) {
+                    let to_bit: u64 = 1u64 << to_idx
+                    let mv_mask: u64 = king_bit | to_bit
+                    fp.kings = fp.kings ^ mv_mask
+                    fp.white = fp.white ^ mv_mask
+                    if (them_bb & to_bit) != 0u64 {
+                        let cp: u64 = fp.pawns & to_bit
+                        let cn: u64 = fp.knights & to_bit
+                        let cb: u64 = fp.bishops & to_bit
+                        let cr: u64 = fp.rooks & to_bit
+                        let cq: u64 = fp.queens & to_bit
+                        fp.pawns = fp.pawns ^ cp
+                        fp.knights = fp.knights ^ cn
+                        fp.bishops = fp.bishops ^ cb
+                        fp.rooks = fp.rooks ^ cr
+                        fp.queens = fp.queens ^ cq
+                        fp.black = fp.black ^ to_bit
+                        let cc: bool = has_them_castle && (to_bit & 0x8100_0000_0000_0000u64) != 0u64
+                        if cc {
+                            fp.castling = if to_bit == 0x0100_0000_0000_0000u64 { k_castle & 7u8 } else { k_castle & 11u8 }
+                        }
+                        total = total + perft_step_black(mut fp, depth)
+                        if cc { fp.castling = k_castle }
+                        fp.black = fp.black ^ to_bit
+                        fp.pawns = fp.pawns ^ cp
+                        fp.knights = fp.knights ^ cn
+                        fp.bishops = fp.bishops ^ cb
+                        fp.rooks = fp.rooks ^ cr
+                        fp.queens = fp.queens ^ cq
+                    } else {
+                        total = total + perft_step_black(mut fp, depth)
+                    }
+                    fp.kings = fp.kings ^ mv_mask
+                    fp.white = fp.white ^ mv_mask
+                }
+                rem_k = rem_k & (rem_k - 1u64)
+            }
+            fp.castling = saved_castle
+        }
+    }
+
+    // 2. Check handling & castling
+    let target_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if checkers != 0u64 {
+        if (checkers & (checkers - 1u64)) != 0u64 {
+            fp.ep_raw = saved_ep
+            return total
+        }
+        if (checkers & ortho_cand) != 0u64 {
+            target_mask = checkers | between_ortho_raw(kidx, checkers.trailing_zeros())
+        } else if (checkers & diag_cand) != 0u64 {
+            target_mask = checkers | between_diag_raw(kidx, checkers.trailing_zeros())
+        } else {
+            target_mask = checkers
+        }
+    } else if (saved_castle & 3u8) != 0u8 {
+        let their_king: u64 = fp.kings & them_bb
+        if (saved_castle & CASTLE_WK) != 0u8
+            && kidx == 4u64
+            && (fp.rooks & us_bb & 0x80u64) != 0u64
+            && (occ & 0x60u64) == 0u64
+            && (their_pawns & 0x0000_0000_0000_F000u64) == 0u64
+            && (their_king & 0x0000_0000_0000_F0F0u64) == 0u64
+            && !is_sq_attacked_no_pk(5u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(6u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            fp.kings = fp.kings ^ 0x50u64
+            fp.rooks = fp.rooks ^ 0xA0u64
+            fp.white = fp.white ^ 0xF0u64
+            fp.castling = saved_castle & 12u8
+            total = total + perft_step_black(mut fp, depth)
+            fp.kings = fp.kings ^ 0x50u64
+            fp.rooks = fp.rooks ^ 0xA0u64
+            fp.white = fp.white ^ 0xF0u64
+            fp.castling = saved_castle
+        }
+        if (saved_castle & CASTLE_WQ) != 0u8
+            && kidx == 4u64
+            && (fp.rooks & us_bb & 0x01u64) != 0u64
+            && (occ & 0x0Eu64) == 0u64
+            && (their_pawns & 0x0000_0000_0000_1E00u64) == 0u64
+            && (their_king & 0x0000_0000_0000_1E1Eu64) == 0u64
+            && !is_sq_attacked_no_pk(3u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(2u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            fp.kings = fp.kings ^ 0x14u64
+            fp.rooks = fp.rooks ^ 0x09u64
+            fp.white = fp.white ^ 0x1Du64
+            fp.castling = saved_castle & 12u8
+            total = total + perft_step_black(mut fp, depth)
+            fp.kings = fp.kings ^ 0x14u64
+            fp.rooks = fp.rooks ^ 0x09u64
+            fp.white = fp.white ^ 0x1Du64
+            fp.castling = saved_castle
+        }
+    }
+
+    // 3. Split orthogonal & diagonal pins
+    let pinned_ortho: u64 = 0u64
+    let xray_r: u64 = ortho_cand & ~direct_r
+    if xray_r != 0u64 {
+        let blockers_r: u64 = direct_r & us_bb
+        if blockers_r != 0u64 {
+            let rem_pr: u64 = rook_attacks_raw(kidx, occ ^ blockers_r) & xray_r
+            while rem_pr != 0u64 {
+                pinned_ortho = pinned_ortho | (between_ortho_raw(kidx, rem_pr.trailing_zeros()) & blockers_r)
+                rem_pr = rem_pr & (rem_pr - 1u64)
+            }
+        }
+    }
+    let pinned_diag: u64 = 0u64
+    let xray_b: u64 = diag_cand & ~direct_b
+    if xray_b != 0u64 {
+        let blockers_b: u64 = direct_b & us_bb
+        if blockers_b != 0u64 {
+            let rem_pb: u64 = bishop_attacks_raw(kidx, occ ^ blockers_b) & xray_b
+            while rem_pb != 0u64 {
+                pinned_diag = pinned_diag | (between_diag_raw(kidx, rem_pb.trailing_zeros()) & blockers_b)
+                rem_pb = rem_pb & (rem_pb - 1u64)
+            }
+        }
+    }
+    let pinned: u64 = pinned_ortho | pinned_diag
+
+    // 4. Pawns (100% bitboard-parallel for BOTH unpinned AND pinned pawns + EP!)
+    let our_pawns: u64 = fp.pawns & us_bb
+    if our_pawns != 0u64 {
+        let push_p: u64 = our_pawns
+        let capl_p: u64 = our_pawns
+        let capr_p: u64 = our_pawns
+        if pinned != 0u64 {
+            let free_p: u64 = our_pawns & ~pinned
+            push_p = free_p | (our_pawns & pinned_ortho & (FILE_A << (kidx & 7u64)))
+            let pd: u64 = our_pawns & pinned_diag
+            capl_p = free_p | (pd & ANTI_MASK[kidx])
+            capr_p = free_p | (pd & DIAG_MASK[kidx])
+        }
+        let p1: u64 = (push_p << 8u64) & empty_bb
+        let p1_ok: u64 = p1 & target_mask
+        let rem_p1: u64 = p1_ok & ~RANK_8
+        while rem_p1 != 0u64 {
+            let to_bit: u64 = rem_p1 & (0u64 - rem_p1)
+            let mv_mask: u64 = to_bit | (to_bit >> 8u64)
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            total = total + perft_step_black(mut fp, depth)
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            rem_p1 = rem_p1 & (rem_p1 - 1u64)
+        }
+        let rem_p2: u64 = ((p1 & 0x0000_0000_00FF_0000u64) << 8u64) & empty_bb & target_mask
+        while rem_p2 != 0u64 {
+            let to_bit: u64 = rem_p2 & (0u64 - rem_p2)
+            let mv_mask: u64 = to_bit | (to_bit >> 16u64)
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            let ep_adj: u64 = (((to_bit & ~FILE_A) >> 1u64) | ((to_bit & ~FILE_H) << 1u64)) & their_pawns
+            if ep_adj != 0u64 {
+                fp.ep_raw = (to_bit.trailing_zeros() - 8u64).to_u8()
+                total = total + perft_step_black(mut fp, depth)
+                fp.ep_raw = 64u8
+            } else {
+                total = total + perft_step_black(mut fp, depth)
+            }
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            rem_p2 = rem_p2 & (rem_p2 - 1u64)
+        }
+        let cl: u64 = ((capl_p & ~FILE_A) << 7u64) & them_bb & target_mask
+        let rem_cl: u64 = cl & ~RANK_8
+        while rem_cl != 0u64 {
+            let to_bit: u64 = rem_cl & (0u64 - rem_cl)
+            let mv_mask: u64 = to_bit | (to_bit >> 7u64)
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = (fp.pawns ^ cp) ^ mv_mask
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            total = total + perft_step_black(mut fp, depth)
+            fp.pawns = (fp.pawns ^ mv_mask) ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            rem_cl = rem_cl & (rem_cl - 1u64)
+        }
+        let cr_att: u64 = ((capr_p & ~FILE_H) << 9u64) & them_bb & target_mask
+        let rem_cr: u64 = cr_att & ~RANK_8
+        while rem_cr != 0u64 {
+            let to_bit: u64 = rem_cr & (0u64 - rem_cr)
+            let mv_mask: u64 = to_bit | (to_bit >> 9u64)
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = (fp.pawns ^ cp) ^ mv_mask
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            total = total + perft_step_black(mut fp, depth)
+            fp.pawns = (fp.pawns ^ mv_mask) ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            rem_cr = rem_cr & (rem_cr - 1u64)
+        }
+        if (our_pawns & RANK_7) != 0u64 {
+            let pr1: u64 = p1_ok & RANK_8
+            while pr1 != 0u64 {
+                let to_bit: u64 = pr1 & (0u64 - pr1)
+                total = total + perft_promo_white(mut fp, to_bit >> 8u64, to_bit, false, saved_castle, depth)
+                pr1 = pr1 & (pr1 - 1u64)
+            }
+            let prl: u64 = cl & RANK_8
+            while prl != 0u64 {
+                let to_bit: u64 = prl & (0u64 - prl)
+                total = total + perft_promo_white(mut fp, to_bit >> 7u64, to_bit, true, saved_castle, depth)
+                prl = prl & (prl - 1u64)
+            }
+            let prr: u64 = cr_att & RANK_8
+            while prr != 0u64 {
+                let to_bit: u64 = prr & (0u64 - prr)
+                total = total + perft_promo_white(mut fp, to_bit >> 9u64, to_bit, true, saved_castle, depth)
+                prr = prr & (prr - 1u64)
+            }
+        }
+        if saved_ep < 64u8 {
+            let ep_idx: u64 = saved_ep.to_u64()
+            let ep_bit: u64 = 1u64 << ep_idx
+            let cap_bit: u64 = 1u64 << (ep_idx - 8u64)
+            let rem_ep: u64 = BLACK_PAWN_ATTACKS[ep_idx] & our_pawns
+            while rem_ep != 0u64 {
+                let from_bit: u64 = rem_ep & (0u64 - rem_ep)
+                if is_ep_legal_white(mut fp, kidx, occ, from_bit, ep_bit, cap_bit) {
+                    let mv_mask: u64 = from_bit | ep_bit
+                    fp.pawns = fp.pawns ^ mv_mask ^ cap_bit
+                    fp.white = fp.white ^ mv_mask
+                    fp.black = fp.black ^ cap_bit
+                    total = total + perft_step_black(mut fp, depth)
+                    fp.pawns = fp.pawns ^ mv_mask ^ cap_bit
+                    fp.white = fp.white ^ mv_mask
+                    fp.black = fp.black ^ cap_bit
+                }
+                rem_ep = rem_ep & (rem_ep - 1u64)
+            }
+        }
+    }
+
+    let legal_dests: u64 = (~us_bb) & target_mask
+
+    // 5. Knights
+    let rem_n: u64 = fp.knights & us_bb & ~pinned
+    while rem_n != 0u64 {
+        let from_idx: u64 = rem_n.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = KNIGHT_ATTACKS[from_idx] & legal_dests
+        let quiets: u64 = att & empty_bb
+        while quiets != 0u64 {
+            let to_bit: u64 = quiets & (0u64 - quiets)
+            let mv_mask: u64 = from_bit | to_bit
+            fp.knights = fp.knights ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            total = total + perft_step_black(mut fp, depth)
+            fp.knights = fp.knights ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            quiets = quiets & (quiets - 1u64)
+        }
+        let caps: u64 = att & them_bb
+        while caps != 0u64 {
+            let to_bit: u64 = caps & (0u64 - caps)
+            let mv_mask: u64 = from_bit | to_bit
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = (fp.knights ^ cn) ^ mv_mask
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            let cc: bool = has_them_castle && (to_bit & 0x8100_0000_0000_0000u64) != 0u64
+            if cc {
+                fp.castling = if to_bit == 0x0100_0000_0000_0000u64 { saved_castle & 7u8 } else { saved_castle & 11u8 }
+            }
+            total = total + perft_step_black(mut fp, depth)
+            if cc { fp.castling = saved_castle }
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = (fp.knights ^ mv_mask) ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            caps = caps & (caps - 1u64)
+        }
+        rem_n = rem_n & (rem_n - 1u64)
+    }
+
+    // 6. Bishops (orthogonally-pinned bishops have 0 legal moves!)
+    let rem_b: u64 = fp.bishops & us_bb & ~pinned_ortho
+    while rem_b != 0u64 {
+        let from_idx: u64 = rem_b.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = bishop_attacks_raw(from_idx, occ) & legal_dests
+        if (pinned_diag & from_bit) != 0u64 {
+            att = att & line_diag_raw(kidx, from_idx)
+        }
+        let quiets: u64 = att & empty_bb
+        while quiets != 0u64 {
+            let to_bit: u64 = quiets & (0u64 - quiets)
+            let mv_mask: u64 = from_bit | to_bit
+            fp.bishops = fp.bishops ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            total = total + perft_step_black(mut fp, depth)
+            fp.bishops = fp.bishops ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            quiets = quiets & (quiets - 1u64)
+        }
+        let caps: u64 = att & them_bb
+        while caps != 0u64 {
+            let to_bit: u64 = caps & (0u64 - caps)
+            let mv_mask: u64 = from_bit | to_bit
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = (fp.bishops ^ cb) ^ mv_mask
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            let cc: bool = has_them_castle && (to_bit & 0x8100_0000_0000_0000u64) != 0u64
+            if cc {
+                fp.castling = if to_bit == 0x0100_0000_0000_0000u64 { saved_castle & 7u8 } else { saved_castle & 11u8 }
+            }
+            total = total + perft_step_black(mut fp, depth)
+            if cc { fp.castling = saved_castle }
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = (fp.bishops ^ mv_mask) ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            caps = caps & (caps - 1u64)
+        }
+        rem_b = rem_b & (rem_b - 1u64)
+    }
+
+    // 7. Rooks (diagonally-pinned rooks have 0 legal moves!)
+    let rem_r: u64 = fp.rooks & us_bb & ~pinned_diag
+    while rem_r != 0u64 {
+        let from_idx: u64 = rem_r.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = rook_attacks_raw(from_idx, occ) & legal_dests
+        if (pinned_ortho & from_bit) != 0u64 {
+            att = att & line_ortho_raw(kidx, from_idx)
+        }
+        if att != 0u64 {
+            let r_castle: u8 = if (saved_castle & 3u8) != 0u8 { saved_castle & CASTLING_MASK[from_idx] } else { saved_castle }
+            let rc_changed: bool = r_castle != saved_castle
+            if rc_changed { fp.castling = r_castle }
+            let quiets: u64 = att & empty_bb
+            while quiets != 0u64 {
+                let to_bit: u64 = quiets & (0u64 - quiets)
+                let mv_mask: u64 = from_bit | to_bit
+                fp.rooks = fp.rooks ^ mv_mask
+                fp.white = fp.white ^ mv_mask
+                total = total + perft_step_black(mut fp, depth)
+                fp.rooks = fp.rooks ^ mv_mask
+                fp.white = fp.white ^ mv_mask
+                quiets = quiets & (quiets - 1u64)
+            }
+            let caps: u64 = att & them_bb
+            while caps != 0u64 {
+                let to_bit: u64 = caps & (0u64 - caps)
+                let mv_mask: u64 = from_bit | to_bit
+                let cp: u64 = fp.pawns & to_bit
+                let cn: u64 = fp.knights & to_bit
+                let cb: u64 = fp.bishops & to_bit
+                let cr: u64 = fp.rooks & to_bit
+                let cq: u64 = fp.queens & to_bit
+                fp.pawns = fp.pawns ^ cp
+                fp.knights = fp.knights ^ cn
+                fp.bishops = fp.bishops ^ cb
+                fp.rooks = (fp.rooks ^ cr) ^ mv_mask
+                fp.queens = fp.queens ^ cq
+                fp.white = fp.white ^ mv_mask
+                fp.black = fp.black ^ to_bit
+                let cc: bool = has_them_castle && (to_bit & 0x8100_0000_0000_0000u64) != 0u64
+                if cc {
+                    fp.castling = if to_bit == 0x0100_0000_0000_0000u64 { r_castle & 7u8 } else { r_castle & 11u8 }
+                }
+                total = total + perft_step_black(mut fp, depth)
+                if cc { fp.castling = r_castle }
+                fp.pawns = fp.pawns ^ cp
+                fp.knights = fp.knights ^ cn
+                fp.bishops = fp.bishops ^ cb
+                fp.rooks = (fp.rooks ^ mv_mask) ^ cr
+                fp.queens = fp.queens ^ cq
+                fp.white = fp.white ^ mv_mask
+                fp.black = fp.black ^ to_bit
+                caps = caps & (caps - 1u64)
+            }
+            if rc_changed { fp.castling = saved_castle }
+        }
+        rem_r = rem_r & (rem_r - 1u64)
+    }
+
+    // 8. Queens (pinned queens only compute their pinned axis!)
+    let rem_q: u64 = fp.queens & us_bb
+    while rem_q != 0u64 {
+        let from_idx: u64 = rem_q.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = if (pinned_ortho & from_bit) != 0u64 {
+            rook_attacks_raw(from_idx, occ) & legal_dests & line_ortho_raw(kidx, from_idx)
+        } else if (pinned_diag & from_bit) != 0u64 {
+            bishop_attacks_raw(from_idx, occ) & legal_dests & line_diag_raw(kidx, from_idx)
+        } else {
+            (bishop_attacks_raw(from_idx, occ) | rook_attacks_raw(from_idx, occ)) & legal_dests
+        }
+        let quiets: u64 = att & empty_bb
+        while quiets != 0u64 {
+            let to_bit: u64 = quiets & (0u64 - quiets)
+            let mv_mask: u64 = from_bit | to_bit
+            fp.queens = fp.queens ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            total = total + perft_step_black(mut fp, depth)
+            fp.queens = fp.queens ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            quiets = quiets & (quiets - 1u64)
+        }
+        let caps: u64 = att & them_bb
+        while caps != 0u64 {
+            let to_bit: u64 = caps & (0u64 - caps)
+            let mv_mask: u64 = from_bit | to_bit
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = (fp.queens ^ cq) ^ mv_mask
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            let cc: bool = has_them_castle && (to_bit & 0x8100_0000_0000_0000u64) != 0u64
+            if cc {
+                fp.castling = if to_bit == 0x0100_0000_0000_0000u64 { saved_castle & 7u8 } else { saved_castle & 11u8 }
+            }
+            total = total + perft_step_black(mut fp, depth)
+            if cc { fp.castling = saved_castle }
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = (fp.queens ^ mv_mask) ^ cq
+            fp.white = fp.white ^ mv_mask
+            fp.black = fp.black ^ to_bit
+            caps = caps & (caps - 1u64)
+        }
+        rem_q = rem_q & (rem_q - 1u64)
+    }
+
+    fp.ep_raw = saved_ep
+    total
+}
+
+/// Zero-copy Black Make/Unmake recursive Perft for `depth >= 2`.
+@overflow(wrap)
+priv fn perft_recurse_black(mut fp: FastPos, depth: u64) -> u64 {
+    let us_bb: u64 = fp.black
+    let them_bb: u64 = fp.white
+    let occ: u64 = us_bb | them_bb
+    let empty_bb: u64 = ~occ
+
+    let kidx: u64 = (fp.kings & us_bb).trailing_zeros()
+    let king_bit: u64 = 1u64 << kidx
+
+    let their_pawns: u64 = fp.pawns & them_bb
+    let their_knights: u64 = fp.knights & them_bb
+    let ortho_sliders: u64 = (fp.rooks | fp.queens) & them_bb
+    let diag_sliders: u64 = (fp.bishops | fp.queens) & them_bb
+
+    let checkers: u64 = (BLACK_PAWN_ATTACKS[kidx] & their_pawns) | (KNIGHT_ATTACKS[kidx] & their_knights)
+    let ortho_cand: u64 = ROOK_EMPTY_MASK[kidx] & ortho_sliders
+    let direct_r: u64 = 0u64
+    if ortho_cand != 0u64 {
+        direct_r = rook_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_r & ortho_cand)
+    }
+    let diag_cand: u64 = BISHOP_EMPTY_MASK[kidx] & diag_sliders
+    let direct_b: u64 = 0u64
+    if diag_cand != 0u64 {
+        direct_b = bishop_attacks_raw(kidx, occ)
+        checkers = checkers | (direct_b & diag_cand)
+    }
+
+    let saved_ep: u8 = fp.ep_raw
+    let saved_castle: u8 = fp.castling
+    let has_them_castle: bool = (saved_castle & 3u8) != 0u8
+    fp.ep_raw = 64u8
+
+    let total: u64 = 0u64
+
+    // 1. King moves
+    let king_cands: u64 = KING_ATTACKS[kidx] & ~us_bb
+    if king_cands != 0u64 {
+        let their_pawn_att: u64 = ((their_pawns & ~FILE_A) << 7u64) | ((their_pawns & ~FILE_H) << 9u64)
+        let their_king_att: u64 = KING_ATTACKS[(fp.kings & them_bb).trailing_zeros()]
+        let rem_k: u64 = king_cands & ~(their_pawn_att | their_king_att)
+        if rem_k != 0u64 {
+            let occ_no_king: u64 = occ ^ king_bit
+            let k_castle: u8 = saved_castle & 3u8
+            fp.castling = k_castle
+            while rem_k != 0u64 {
+                let to_idx: u64 = rem_k.trailing_zeros()
+                if !is_sq_attacked_no_pk(to_idx, occ_no_king, their_knights, ortho_sliders, diag_sliders) {
+                    let to_bit: u64 = 1u64 << to_idx
+                    let mv_mask: u64 = king_bit | to_bit
+                    fp.kings = fp.kings ^ mv_mask
+                    fp.black = fp.black ^ mv_mask
+                    if (them_bb & to_bit) != 0u64 {
+                        let cp: u64 = fp.pawns & to_bit
+                        let cn: u64 = fp.knights & to_bit
+                        let cb: u64 = fp.bishops & to_bit
+                        let cr: u64 = fp.rooks & to_bit
+                        let cq: u64 = fp.queens & to_bit
+                        fp.pawns = fp.pawns ^ cp
+                        fp.knights = fp.knights ^ cn
+                        fp.bishops = fp.bishops ^ cb
+                        fp.rooks = fp.rooks ^ cr
+                        fp.queens = fp.queens ^ cq
+                        fp.white = fp.white ^ to_bit
+                        let cc: bool = has_them_castle && (to_bit & 0x81u64) != 0u64
+                        if cc {
+                            fp.castling = if to_bit == 0x01u64 { k_castle & 13u8 } else { k_castle & 14u8 }
+                        }
+                        total = total + perft_step_white(mut fp, depth)
+                        if cc { fp.castling = k_castle }
+                        fp.white = fp.white ^ to_bit
+                        fp.pawns = fp.pawns ^ cp
+                        fp.knights = fp.knights ^ cn
+                        fp.bishops = fp.bishops ^ cb
+                        fp.rooks = fp.rooks ^ cr
+                        fp.queens = fp.queens ^ cq
+                    } else {
+                        total = total + perft_step_white(mut fp, depth)
+                    }
+                    fp.kings = fp.kings ^ mv_mask
+                    fp.black = fp.black ^ mv_mask
+                }
+                rem_k = rem_k & (rem_k - 1u64)
+            }
+            fp.castling = saved_castle
+        }
+    }
+
+    // 2. Check handling & castling
+    let target_mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if checkers != 0u64 {
+        if (checkers & (checkers - 1u64)) != 0u64 {
+            fp.ep_raw = saved_ep
+            return total
+        }
+        if (checkers & ortho_cand) != 0u64 {
+            target_mask = checkers | between_ortho_raw(kidx, checkers.trailing_zeros())
+        } else if (checkers & diag_cand) != 0u64 {
+            target_mask = checkers | between_diag_raw(kidx, checkers.trailing_zeros())
+        } else {
+            target_mask = checkers
+        }
+    } else if (saved_castle & 12u8) != 0u8 {
+        let their_king: u64 = fp.kings & them_bb
+        if (saved_castle & CASTLE_BK) != 0u8
+            && kidx == 60u64
+            && (fp.rooks & us_bb & 0x8000_0000_0000_0000u64) != 0u64
+            && (occ & 0x6000_0000_0000_0000u64) == 0u64
+            && (their_pawns & 0x00F0_0000_0000_0000u64) == 0u64
+            && (their_king & 0xF0F0_0000_0000_0000u64) == 0u64
+            && !is_sq_attacked_no_pk(61u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(62u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            fp.kings = fp.kings ^ 0x5000_0000_0000_0000u64
+            fp.rooks = fp.rooks ^ 0xA000_0000_0000_0000u64
+            fp.black = fp.black ^ 0xF000_0000_0000_0000u64
+            fp.castling = saved_castle & 3u8
+            total = total + perft_step_white(mut fp, depth)
+            fp.kings = fp.kings ^ 0x5000_0000_0000_0000u64
+            fp.rooks = fp.rooks ^ 0xA000_0000_0000_0000u64
+            fp.black = fp.black ^ 0xF000_0000_0000_0000u64
+            fp.castling = saved_castle
+        }
+        if (saved_castle & CASTLE_BQ) != 0u8
+            && kidx == 60u64
+            && (fp.rooks & us_bb & 0x0100_0000_0000_0000u64) != 0u64
+            && (occ & 0x0E00_0000_0000_0000u64) == 0u64
+            && (their_pawns & 0x001E_0000_0000_0000u64) == 0u64
+            && (their_king & 0x1E1E_0000_0000_0000u64) == 0u64
+            && !is_sq_attacked_no_pk(59u64, occ, their_knights, ortho_sliders, diag_sliders)
+            && !is_sq_attacked_no_pk(58u64, occ, their_knights, ortho_sliders, diag_sliders)
+        {
+            fp.kings = fp.kings ^ 0x1400_0000_0000_0000u64
+            fp.rooks = fp.rooks ^ 0x0900_0000_0000_0000u64
+            fp.black = fp.black ^ 0x1D00_0000_0000_0000u64
+            fp.castling = saved_castle & 3u8
+            total = total + perft_step_white(mut fp, depth)
+            fp.kings = fp.kings ^ 0x1400_0000_0000_0000u64
+            fp.rooks = fp.rooks ^ 0x0900_0000_0000_0000u64
+            fp.black = fp.black ^ 0x1D00_0000_0000_0000u64
+            fp.castling = saved_castle
+        }
+    }
+
+    // 3. Split orthogonal & diagonal pins
+    let pinned_ortho: u64 = 0u64
+    let xray_r: u64 = ortho_cand & ~direct_r
+    if xray_r != 0u64 {
+        let blockers_r: u64 = direct_r & us_bb
+        if blockers_r != 0u64 {
+            let rem_pr: u64 = rook_attacks_raw(kidx, occ ^ blockers_r) & xray_r
+            while rem_pr != 0u64 {
+                pinned_ortho = pinned_ortho | (between_ortho_raw(kidx, rem_pr.trailing_zeros()) & blockers_r)
+                rem_pr = rem_pr & (rem_pr - 1u64)
+            }
+        }
+    }
+    let pinned_diag: u64 = 0u64
+    let xray_b: u64 = diag_cand & ~direct_b
+    if xray_b != 0u64 {
+        let blockers_b: u64 = direct_b & us_bb
+        if blockers_b != 0u64 {
+            let rem_pb: u64 = bishop_attacks_raw(kidx, occ ^ blockers_b) & xray_b
+            while rem_pb != 0u64 {
+                pinned_diag = pinned_diag | (between_diag_raw(kidx, rem_pb.trailing_zeros()) & blockers_b)
+                rem_pb = rem_pb & (rem_pb - 1u64)
+            }
+        }
+    }
+    let pinned: u64 = pinned_ortho | pinned_diag
+
+    // 4. Pawns (100% bitboard-parallel for BOTH unpinned AND pinned pawns + EP!)
+    let our_pawns: u64 = fp.pawns & us_bb
+    if our_pawns != 0u64 {
+        let push_p: u64 = our_pawns
+        let capl_p: u64 = our_pawns
+        let capr_p: u64 = our_pawns
+        if pinned != 0u64 {
+            let free_p: u64 = our_pawns & ~pinned
+            push_p = free_p | (our_pawns & pinned_ortho & (FILE_A << (kidx & 7u64)))
+            let pd: u64 = our_pawns & pinned_diag
+            capl_p = free_p | (pd & DIAG_MASK[kidx])
+            capr_p = free_p | (pd & ANTI_MASK[kidx])
+        }
+        let p1: u64 = (push_p >> 8u64) & empty_bb
+        let p1_ok: u64 = p1 & target_mask
+        let rem_p1: u64 = p1_ok & ~RANK_1
+        while rem_p1 != 0u64 {
+            let to_bit: u64 = rem_p1 & (0u64 - rem_p1)
+            let mv_mask: u64 = to_bit | (to_bit << 8u64)
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            total = total + perft_step_white(mut fp, depth)
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            rem_p1 = rem_p1 & (rem_p1 - 1u64)
+        }
+        let rem_p2: u64 = ((p1 & 0x0000_FF00_0000_0000u64) >> 8u64) & empty_bb & target_mask
+        while rem_p2 != 0u64 {
+            let to_bit: u64 = rem_p2 & (0u64 - rem_p2)
+            let mv_mask: u64 = to_bit | (to_bit << 16u64)
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            let ep_adj: u64 = (((to_bit & ~FILE_A) >> 1u64) | ((to_bit & ~FILE_H) << 1u64)) & their_pawns
+            if ep_adj != 0u64 {
+                fp.ep_raw = (to_bit.trailing_zeros() + 8u64).to_u8()
+                total = total + perft_step_white(mut fp, depth)
+                fp.ep_raw = 64u8
+            } else {
+                total = total + perft_step_white(mut fp, depth)
+            }
+            fp.pawns = fp.pawns ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            rem_p2 = rem_p2 & (rem_p2 - 1u64)
+        }
+        let cl: u64 = ((capl_p & ~FILE_A) >> 9u64) & them_bb & target_mask
+        let rem_cl: u64 = cl & ~RANK_1
+        while rem_cl != 0u64 {
+            let to_bit: u64 = rem_cl & (0u64 - rem_cl)
+            let mv_mask: u64 = to_bit | (to_bit << 9u64)
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = (fp.pawns ^ cp) ^ mv_mask
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            total = total + perft_step_white(mut fp, depth)
+            fp.pawns = (fp.pawns ^ mv_mask) ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            rem_cl = rem_cl & (rem_cl - 1u64)
+        }
+        let cr_att: u64 = ((capr_p & ~FILE_H) >> 7u64) & them_bb & target_mask
+        let rem_cr: u64 = cr_att & ~RANK_1
+        while rem_cr != 0u64 {
+            let to_bit: u64 = rem_cr & (0u64 - rem_cr)
+            let mv_mask: u64 = to_bit | (to_bit << 7u64)
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = (fp.pawns ^ cp) ^ mv_mask
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            total = total + perft_step_white(mut fp, depth)
+            fp.pawns = (fp.pawns ^ mv_mask) ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            rem_cr = rem_cr & (rem_cr - 1u64)
+        }
+        if (our_pawns & RANK_2) != 0u64 {
+            let pr1: u64 = p1_ok & RANK_1
+            while pr1 != 0u64 {
+                let to_bit: u64 = pr1 & (0u64 - pr1)
+                total = total + perft_promo_black(mut fp, to_bit << 8u64, to_bit, false, saved_castle, depth)
+                pr1 = pr1 & (pr1 - 1u64)
+            }
+            let prl: u64 = cl & RANK_1
+            while prl != 0u64 {
+                let to_bit: u64 = prl & (0u64 - prl)
+                total = total + perft_promo_black(mut fp, to_bit << 9u64, to_bit, true, saved_castle, depth)
+                prl = prl & (prl - 1u64)
+            }
+            let prr: u64 = cr_att & RANK_1
+            while prr != 0u64 {
+                let to_bit: u64 = prr & (0u64 - prr)
+                total = total + perft_promo_black(mut fp, to_bit << 7u64, to_bit, true, saved_castle, depth)
+                prr = prr & (prr - 1u64)
+            }
+        }
+        if saved_ep < 64u8 {
+            let ep_idx: u64 = saved_ep.to_u64()
+            let ep_bit: u64 = 1u64 << ep_idx
+            let cap_bit: u64 = 1u64 << (ep_idx + 8u64)
+            let rem_ep: u64 = WHITE_PAWN_ATTACKS[ep_idx] & our_pawns
+            while rem_ep != 0u64 {
+                let from_bit: u64 = rem_ep & (0u64 - rem_ep)
+                if is_ep_legal_black(mut fp, kidx, occ, from_bit, ep_bit, cap_bit) {
+                    let mv_mask: u64 = from_bit | ep_bit
+                    fp.pawns = fp.pawns ^ mv_mask ^ cap_bit
+                    fp.black = fp.black ^ mv_mask
+                    fp.white = fp.white ^ cap_bit
+                    total = total + perft_step_white(mut fp, depth)
+                    fp.pawns = fp.pawns ^ mv_mask ^ cap_bit
+                    fp.black = fp.black ^ mv_mask
+                    fp.white = fp.white ^ cap_bit
+                }
+                rem_ep = rem_ep & (rem_ep - 1u64)
+            }
+        }
+    }
+
+    let legal_dests: u64 = (~us_bb) & target_mask
+
+    // 5. Knights
+    let rem_n: u64 = fp.knights & us_bb & ~pinned
+    while rem_n != 0u64 {
+        let from_idx: u64 = rem_n.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = KNIGHT_ATTACKS[from_idx] & legal_dests
+        let quiets: u64 = att & empty_bb
+        while quiets != 0u64 {
+            let to_bit: u64 = quiets & (0u64 - quiets)
+            let mv_mask: u64 = from_bit | to_bit
+            fp.knights = fp.knights ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            total = total + perft_step_white(mut fp, depth)
+            fp.knights = fp.knights ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            quiets = quiets & (quiets - 1u64)
+        }
+        let caps: u64 = att & them_bb
+        while caps != 0u64 {
+            let to_bit: u64 = caps & (0u64 - caps)
+            let mv_mask: u64 = from_bit | to_bit
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = (fp.knights ^ cn) ^ mv_mask
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            let cc: bool = has_them_castle && (to_bit & 0x81u64) != 0u64
+            if cc {
+                fp.castling = if to_bit == 0x01u64 { saved_castle & 13u8 } else { saved_castle & 14u8 }
+            }
+            total = total + perft_step_white(mut fp, depth)
+            if cc { fp.castling = saved_castle }
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = (fp.knights ^ mv_mask) ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            caps = caps & (caps - 1u64)
+        }
+        rem_n = rem_n & (rem_n - 1u64)
+    }
+
+    // 6. Bishops (orthogonally-pinned bishops have 0 legal moves!)
+    let rem_b: u64 = fp.bishops & us_bb & ~pinned_ortho
+    while rem_b != 0u64 {
+        let from_idx: u64 = rem_b.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = bishop_attacks_raw(from_idx, occ) & legal_dests
+        if (pinned_diag & from_bit) != 0u64 {
+            att = att & line_diag_raw(kidx, from_idx)
+        }
+        let quiets: u64 = att & empty_bb
+        while quiets != 0u64 {
+            let to_bit: u64 = quiets & (0u64 - quiets)
+            let mv_mask: u64 = from_bit | to_bit
+            fp.bishops = fp.bishops ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            total = total + perft_step_white(mut fp, depth)
+            fp.bishops = fp.bishops ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            quiets = quiets & (quiets - 1u64)
+        }
+        let caps: u64 = att & them_bb
+        while caps != 0u64 {
+            let to_bit: u64 = caps & (0u64 - caps)
+            let mv_mask: u64 = from_bit | to_bit
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = (fp.bishops ^ cb) ^ mv_mask
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            let cc: bool = has_them_castle && (to_bit & 0x81u64) != 0u64
+            if cc {
+                fp.castling = if to_bit == 0x01u64 { saved_castle & 13u8 } else { saved_castle & 14u8 }
+            }
+            total = total + perft_step_white(mut fp, depth)
+            if cc { fp.castling = saved_castle }
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = (fp.bishops ^ mv_mask) ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = fp.queens ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            caps = caps & (caps - 1u64)
+        }
+        rem_b = rem_b & (rem_b - 1u64)
+    }
+
+    // 7. Rooks (diagonally-pinned rooks have 0 legal moves!)
+    let rem_r: u64 = fp.rooks & us_bb & ~pinned_diag
+    while rem_r != 0u64 {
+        let from_idx: u64 = rem_r.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = rook_attacks_raw(from_idx, occ) & legal_dests
+        if (pinned_ortho & from_bit) != 0u64 {
+            att = att & line_ortho_raw(kidx, from_idx)
+        }
+        if att != 0u64 {
+            let r_castle: u8 = if (saved_castle & 12u8) != 0u8 { saved_castle & CASTLING_MASK[from_idx] } else { saved_castle }
+            let rc_changed: bool = r_castle != saved_castle
+            if rc_changed { fp.castling = r_castle }
+            let quiets: u64 = att & empty_bb
+            while quiets != 0u64 {
+                let to_bit: u64 = quiets & (0u64 - quiets)
+                let mv_mask: u64 = from_bit | to_bit
+                fp.rooks = fp.rooks ^ mv_mask
+                fp.black = fp.black ^ mv_mask
+                total = total + perft_step_white(mut fp, depth)
+                fp.rooks = fp.rooks ^ mv_mask
+                fp.black = fp.black ^ mv_mask
+                quiets = quiets & (quiets - 1u64)
+            }
+            let caps: u64 = att & them_bb
+            while caps != 0u64 {
+                let to_bit: u64 = caps & (0u64 - caps)
+                let mv_mask: u64 = from_bit | to_bit
+                let cp: u64 = fp.pawns & to_bit
+                let cn: u64 = fp.knights & to_bit
+                let cb: u64 = fp.bishops & to_bit
+                let cr: u64 = fp.rooks & to_bit
+                let cq: u64 = fp.queens & to_bit
+                fp.pawns = fp.pawns ^ cp
+                fp.knights = fp.knights ^ cn
+                fp.bishops = fp.bishops ^ cb
+                fp.rooks = (fp.rooks ^ cr) ^ mv_mask
+                fp.queens = fp.queens ^ cq
+                fp.black = fp.black ^ mv_mask
+                fp.white = fp.white ^ to_bit
+                let cc: bool = has_them_castle && (to_bit & 0x81u64) != 0u64
+                if cc {
+                    fp.castling = if to_bit == 0x01u64 { r_castle & 13u8 } else { r_castle & 14u8 }
+                }
+                total = total + perft_step_white(mut fp, depth)
+                if cc { fp.castling = r_castle }
+                fp.pawns = fp.pawns ^ cp
+                fp.knights = fp.knights ^ cn
+                fp.bishops = fp.bishops ^ cb
+                fp.rooks = (fp.rooks ^ mv_mask) ^ cr
+                fp.queens = fp.queens ^ cq
+                fp.black = fp.black ^ mv_mask
+                fp.white = fp.white ^ to_bit
+                caps = caps & (caps - 1u64)
+            }
+            if rc_changed { fp.castling = saved_castle }
+        }
+        rem_r = rem_r & (rem_r - 1u64)
+    }
+
+    // 8. Queens (pinned queens only compute their pinned axis!)
+    let rem_q: u64 = fp.queens & us_bb
+    while rem_q != 0u64 {
+        let from_idx: u64 = rem_q.trailing_zeros()
+        let from_bit: u64 = 1u64 << from_idx
+        let att: u64 = if (pinned_ortho & from_bit) != 0u64 {
+            rook_attacks_raw(from_idx, occ) & legal_dests & line_ortho_raw(kidx, from_idx)
+        } else if (pinned_diag & from_bit) != 0u64 {
+            bishop_attacks_raw(from_idx, occ) & legal_dests & line_diag_raw(kidx, from_idx)
+        } else {
+            (bishop_attacks_raw(from_idx, occ) | rook_attacks_raw(from_idx, occ)) & legal_dests
+        }
+        let quiets: u64 = att & empty_bb
+        while quiets != 0u64 {
+            let to_bit: u64 = quiets & (0u64 - quiets)
+            let mv_mask: u64 = from_bit | to_bit
+            fp.queens = fp.queens ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            total = total + perft_step_white(mut fp, depth)
+            fp.queens = fp.queens ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            quiets = quiets & (quiets - 1u64)
+        }
+        let caps: u64 = att & them_bb
+        while caps != 0u64 {
+            let to_bit: u64 = caps & (0u64 - caps)
+            let mv_mask: u64 = from_bit | to_bit
+            let cp: u64 = fp.pawns & to_bit
+            let cn: u64 = fp.knights & to_bit
+            let cb: u64 = fp.bishops & to_bit
+            let cr: u64 = fp.rooks & to_bit
+            let cq: u64 = fp.queens & to_bit
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = (fp.queens ^ cq) ^ mv_mask
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            let cc: bool = has_them_castle && (to_bit & 0x81u64) != 0u64
+            if cc {
+                fp.castling = if to_bit == 0x01u64 { saved_castle & 13u8 } else { saved_castle & 14u8 }
+            }
+            total = total + perft_step_white(mut fp, depth)
+            if cc { fp.castling = saved_castle }
+            fp.pawns = fp.pawns ^ cp
+            fp.knights = fp.knights ^ cn
+            fp.bishops = fp.bishops ^ cb
+            fp.rooks = fp.rooks ^ cr
+            fp.queens = (fp.queens ^ mv_mask) ^ cq
+            fp.black = fp.black ^ mv_mask
+            fp.white = fp.white ^ to_bit
+            caps = caps & (caps - 1u64)
+        }
+        rem_q = rem_q & (rem_q - 1u64)
+    }
+
+    fp.ep_raw = saved_ep
+    total
+}
+
 /// Count exact legal move-tree leaf nodes at `depth` plies from `pos` (Perft).
 ///
-/// Uses bulk counting at `depth == 1` and stack-only `MoveList` buffers; verified under
-/// `@budget(max_heap_allocs: 0)`.
+/// Uses zero-copy color-specialized Make/Unmake bitboard recursion, Fancy Magic bishop +
+/// Kindergarten rook sliding attacks, split orthogonal/diagonal pin masks, and 100% bitboard-parallel
+/// `popcount()` leaf bulk counting at `depth == 1`; verified under `@budget(max_heap_allocs: 0)`.
 pub fn perft(pos: Position, depth: u64) -> u64 {
     if depth == 0u64 {
         return 1u64
     }
-    let list: MoveList = MoveList.new()
-    generate_legal_moves_into(pos, mut list)
-    if depth == 1u64 {
-        return list.len
+    if (pos.kings & pos.white) == 0u64 || (pos.kings & pos.black) == 0u64 {
+        return 0u64
     }
-    let total: u64 = 0u64
-    for i in 0u64..list.len {
-        let next: Position = play_move(pos, list.moves[i])
-        total += perft(next, depth - 1u64)
+    let fp: FastPos = fast_pos_from_position(pos)
+    match pos.turn {
+        .White => {
+            if depth == 1u64 {
+                perft_count_white(mut fp)
+            } else {
+                perft_recurse_white(mut fp, depth)
+            }
+        },
+        .Black => {
+            if depth == 1u64 {
+                perft_count_black(mut fp)
+            } else {
+                perft_recurse_black(mut fp, depth)
+            }
+        },
     }
-    total
 }
 
 /// Run Perft to `depth` while explicitly verifying `next.zobrist_hash == zobrist_recompute(next)`
