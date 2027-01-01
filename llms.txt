@@ -1,0 +1,31 @@
+# chess-pgn-fen (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Perft-verified legal chess rules engine, FEN, PGN (SAN + RAV variations + NAG), UCI protocol, and Zobrist hashing
+
+- Version: v0.2.0
+- Package name: chess_pgn_fen
+- Install: `blood pkg add github:Blood-Libs/chess-pgn-fen@v0.2.0 --name chess_pgn_fen`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/chess-pgn-fen
+- Docs: https://blood-libs.github.io/chess-pgn-fen/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.149 ms vs Rust 0.405 ms (2.72x Rust/Blood)
+- WASM32: Blood 0.175 ms vs Rust 0.517 ms
+- Native ELF: Blood 239.5 KiB vs Rust 1085.8 KiB (-78%)
+- Peak RSS: Blood 1668 KiB vs Rust 2660 KiB (-37%)
+
+## Modules (10 source files, 9434 LOC, 52 pub fn)
+- `attacks.blood` (516 LOC, 6 pub fn, 8 pub types)
+- `bishop_magic.blood` (1370 LOC, 0 pub fn, 0 pub types)
+- `board.blood` (651 LOC, 0 pub fn, 31 pub types)
+- `error.blood` (98 LOC, 0 pub fn, 1 pub types)
+- `fen.blood` (639 LOC, 5 pub fn, 3 pub types)
+- `movegen.blood` (2527 LOC, 16 pub fn, 0 pub types)
+- `pgn.blood` (1147 LOC, 9 pub fn, 9 pub types)
+- `san.blood` (266 LOC, 3 pub fn, 0 pub types)
+- `uci.blood` (1093 LOC, 8 pub fn, 8 pub types)
+- `zobrist.blood` (290 LOC, 5 pub fn, 0 pub types)
