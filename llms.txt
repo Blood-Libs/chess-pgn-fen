@@ -29,3 +29,6 @@
 - `san.blood` (266 LOC, 3 pub fn, 0 pub types)
 - `uci.blood` (1093 LOC, 8 pub fn, 8 pub types)
 - `zobrist.blood` (290 LOC, 5 pub fn, 0 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
